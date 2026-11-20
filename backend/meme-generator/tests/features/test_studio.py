@@ -116,7 +116,9 @@ class StudioTests(unittest.TestCase):
         payload={'image':self.image(),'idempotency_key':'ai-first-job','rights_attested':True}
         r=self.client.post('/studio/templates/ai',json=payload);self.assertEqual(r.status_code,201,r.text)
         self.assertEqual(self.client.post('/studio/templates/ai',json=payload).json()['id'],r.json()['id'])
-        self.assertEqual(self.client.post('/studio/templates/ai',json={**payload,'idempotency_key':'ai-second-job'}).status_code,429)
+        limited=self.client.post('/studio/templates/ai',json={**payload,'idempotency_key':'ai-second-job'})
+        self.assertEqual(limited.status_code,429)
+        self.assertEqual(limited.json()['detail'],'今天的识图制模次数已用完，明天再来吧')
         with patch('meme_generator.features.quality.convert_caption',side_effect=ValueError('uncertain')):studio.work_one()
         self.assertEqual(self.client.get('/studio/jobs/'+r.json()['id']).json()['status'],'needs_manual')
         db=studio.init();self.assertEqual(db.execute('SELECT count(*) FROM templates').fetchone()[0],0);db.close()

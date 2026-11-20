@@ -25,7 +25,7 @@
           <view v-if="textMax>0" class="text-input-section"><view class="section-heading"><text class="detail-label">写点什么</text><text class="step-tag">{{textRange.min===textRange.max ? textRange.max+'段文字' : textRange.min+'–'+textRange.max+'段'}}</text></view><view v-for="(val,idx) in textInputs" :key="idx" class="text-input-item"><view class="field-row"><text>文字 {{idx+1}} · {{idx<textRange.min?'必填':'可选'}}</text><text>{{(val||'').length}} / {{getTextMaxLength(idx)}}</text></view><textarea class="text-input" auto-height :show-confirm-bar="false" :placeholder="getTextPlaceholder(idx)" v-model="textInputs[idx]" :maxlength="getTextMaxLength(idx)" :cursor-spacing="100"/></view></view>
           <button class="more-info" @click="moreInfo=!moreInfo">模板说明与素材来源 <text>{{moreInfo?'−':'＋'}}</text></button>
           <view v-if="moreInfo" class="template-info-section">
-            <text>关键词：{{(detail?.keywords||[]).join('、') || '无'}}</text>
+            <text>关键词：{{displayKeywords.join('、') || '无'}}</text>
             <text>标签：{{(detail?.tags||[]).join('、') || '无'}}</text>
             <text v-if="detail?.defaultTexts?.length">默认文字：{{detail.defaultTexts.join('、')}}</text>
             <text v-if="detail?.localCapable">支持本机快制，不兼容时自动使用云端合成。</text>
@@ -42,10 +42,17 @@
 <script>
 import ImageEditor from '@/components/TemplateImageEditor.vue'
 import ReportTemplate from '@/components/ReportTemplate.vue'
+const keywordLabels = new Map([['ai cat', '合成猫咪'], ['cat ai', '合成猫咪'], ['ai', '合成图像']])
+
 export default {
   name: 'TemplateDetailModal',
   data:()=>({moreInfo:false,blendOptions:[{value:'color',label:'自然融合'},{value:'seamless',label:'无缝融合'},{value:'expression',label:'原表情优先'},{value:'replace',label:'原图替换'}]}),
-  computed:{bodyHeight(){const win=uni.getWindowInfo?.()||uni.getSystemInfoSync();return Math.max(120,Math.min(win.windowHeight-330,140+(this.imageInputCount?280:0)+this.textInputs.length*105+(this.moreInfo?160:50)))},inputHint(){if(this.editorBusy)return '图片处理中，请稍等一下';const min=Number(String(this.detail?.imageCount||'0-0').split('-')[0]);if(this.templateImages.length<min)return `再添加 ${min-this.templateImages.length} 张图片就好`;const filled=this.textInputs.filter(t=>String(t||'').trim()).length;if(filled<this.textRange.min)return `还需要 ${this.textRange.min-filled} 段文字`;return '准备好了，让表情出场吧'}},
+  computed:{
+    displayKeywords() {
+      const words = this.detail?.keywords || []
+      return [...new Set(words.map(word => keywordLabels.get(word.toLowerCase()) || word))]
+    },
+    bodyHeight(){const win=uni.getWindowInfo?.()||uni.getSystemInfoSync();return Math.max(120,Math.min(win.windowHeight-330,140+(this.imageInputCount?280:0)+this.textInputs.length*105+(this.moreInfo?160:50)))},inputHint(){if(this.editorBusy)return '图片处理中，请稍等一下';const min=Number(String(this.detail?.imageCount||'0-0').split('-')[0]);if(this.templateImages.length<min)return `再添加 ${min-this.templateImages.length} 张图片就好`;const filled=this.textInputs.filter(t=>String(t||'').trim()).length;if(filled<this.textRange.min)return `还需要 ${this.textRange.min-filled} 段文字`;return '准备好了，让表情出场吧'}},
   components: { ImageEditor, ReportTemplate },
   props: {
     show: { type: Boolean, required: true },

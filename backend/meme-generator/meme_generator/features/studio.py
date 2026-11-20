@@ -26,6 +26,7 @@ router = APIRouter(prefix='/studio')
 from .result_collage import studio_router as collage_router
 router.include_router(collage_router)
 TTL = 7 * 86400
+TEMPLATE_QUOTA_MESSAGE = '今天的识图制模次数已用完，明天再来吧'
 normalization_slots=threading.BoundedSemaphore(2)
 
 
@@ -130,7 +131,7 @@ def enqueue(kind, payload, idem, user):
                         raise HTTPException(429,'识图已尝试 3 次，请一小时后再试，手动创作仍可使用')
                     day=datetime.now(ZoneInfo('Asia/Shanghai')).date().isoformat()
                     if db.execute('SELECT 1 FROM studio_ai_daily WHERE user_id=? AND day=?',(user['id'],day)).fetchone():
-                        raise HTTPException(429,'今天的 AI 模板机会已经用过啦，明天再来')
+                        raise HTTPException(429,TEMPLATE_QUOTA_MESSAGE)
                     db.execute('INSERT INTO studio_ai_daily VALUES(?,?,?)',(user['id'],day,identifier))
                     db.execute('INSERT INTO studio_ai_attempts VALUES(?,?)',(user['id'],stamp))
                 db.execute('INSERT INTO studio_jobs(id,user_id,kind,idem,digest,payload,status,created,updated) VALUES(?,?,?,?,?,?,\'queued\',?,?)',(identifier,user['id'],kind,idem,digest,json.dumps(payload),stamp,stamp))
