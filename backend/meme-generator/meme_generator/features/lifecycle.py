@@ -178,6 +178,8 @@ class CaptionReview(BaseModel):
 def review_captions(identifier: str, params: CaptionReview, user=Depends(current_user)):
     from .storage import write_guard
 
+    from .content_safety import check_text
+    check_text(params.texts, user, scene=3)
     with write_guard(user["id"], 16384):
         row = studio.own_template(identifier, user)
         metadata = json.loads(row["metadata"])

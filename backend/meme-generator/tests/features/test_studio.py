@@ -51,6 +51,8 @@ class StudioTests(unittest.TestCase):
         self.assertEqual(self.client.get(url).status_code,404)
 
     def setUp(self):
+        self.provider=patch.object(studio.content_safety, '_check')
+        self.provider.start();self.addCleanup(self.provider.stop)
         self.temp=tempfile.TemporaryDirectory();self.env=patch.dict(os.environ,{'GENSTICKER_STATE_DIR':self.temp.name});self.env.start()
         db=account.connection()
         with db:
@@ -150,12 +152,16 @@ class StudioTests(unittest.TestCase):
             def get(self,*args,**kwargs):return Reply({'access_token':'not-for-logs','expires_in':7200})
             def post(self,url,**kwargs):
                 calls.append(url)
+                if url.endswith('stable_token'):return Reply({'access_token':'not-for-logs','expires_in':7200})
                 if url.endswith('msg_sec_check'):return Reply({'errcode':0,'result':{'suggest':'pass'}})
                 return Reply({'errcode':self.image_code})
-        provider=Provider()
-        with patch.dict(os.environ,{'WX_APPID':'configured','WX_APP_SECRET':'not-for-output'}),patch.dict(studio._token,{'value':'','expires':0}),patch.object(studio.httpx,'Client',return_value=provider):
+        provider=Provider();self.provider.stop()
+        studio.content_safety._passes.clear()
+        with patch.dict(os.environ,{'WX_APPID':'configured','WX_APP_SECRET':'not-for-output'}),patch.dict(studio.content_safety._token,{'value':'','expires':0}),patch.object(studio.content_safety.httpx,'Client',return_value=provider):
             self.assertEqual(studio.moderate(row)[0],'published');self.assertTrue(any(u.endswith('msg_sec_check') for u in calls));self.assertTrue(any(u.endswith('img_sec_check') for u in calls))
+            studio.content_safety._passes.clear()
             provider.image_code=87014;self.assertEqual(studio.moderate(row)[0],'rejected')
+            studio.content_safety._passes.clear()
             provider.image_code=48001;self.assertEqual(studio.moderate(row)[0],'pending')
 
     def test_publish_requires_rights_and_workflow_records_stay_private(self):
@@ -170,7 +176,8 @@ class StudioTests(unittest.TestCase):
         self.assertEqual(self.client.post('/studio/templates',json={'name':'unsafe','spec':spec}).status_code,422)
     def test_moderation_unavailable_never_publishes_and_success_does(self):
         item=self.creation();row=studio.own_template(item['id'],{'id':'alice'})
-        with patch.dict(os.environ,{'WX_APPID':'','WX_APP_SECRET':''}):self.assertEqual(studio.moderate(row)[0],'pending')
+        self.provider.stop()
+        with patch.dict(os.environ,{'WX_APPID':'','WX_APP_SECRET':''}),patch.dict(studio.content_safety._token,{'expires':0}),patch.dict(studio.content_safety._passes,clear=True):self.assertEqual(studio.moderate(row)[0],'pending')
         with patch.object(studio,'moderate',return_value=('pending','等待检查')):studio.publish_owned(item['id'],{'id':'alice'})
         db=studio.init();self.assertEqual(db.execute('SELECT count(*) FROM templates').fetchone()[0],0);db.close()
         with patch.object(studio,'moderate',return_value=('published','通过')):result=studio.publish_owned(item['id'],{'id':'alice'})

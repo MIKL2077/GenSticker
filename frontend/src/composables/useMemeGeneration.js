@@ -1,3 +1,4 @@
+import {checkImage,checkText,violationMessage} from '@/services/contentSafety'
 import {holdBackgroundWork} from '@/services/backgroundActivity'
 import {notifyGeneration,noticeIdentity} from '@/services/generationNotice'
 import {writeOwnedFile} from '@/services/ownedFiles'
@@ -38,7 +39,7 @@ export function useMemeGeneration(showStatusMessage) {
     form.append('extract_subject', String(!!extra?.options?.extractSubject))
     const resp = await fetch(url, { method: 'POST', body: form, headers:visitorHeaders() })
     const ct = resp.headers.get('content-type') || ''
-    if (!resp.ok) throw new Error(`上传失败: ${resp.status}`)
+    if (!resp.ok) throw new Error((await resp.json().catch(()=>({}))).detail || `上传失败: ${resp.status}`)
     if (ct.startsWith('image/')) {
       const blob = await resp.blob()
       const arrayBuf = await blob.arrayBuffer()
@@ -114,9 +115,12 @@ export function useMemeGeneration(showStatusMessage) {
       }
       const isH5 = typeof window !== 'undefined' && typeof document !== 'undefined'
       if (!isH5 && !options.extractSubject) {
+        await checkText([...texts, ...Object.values(args)])
         const local = await tryClientRender(templateKey, await prepareImages(imagesToUpload), texts, args)
         if(epoch!==generationEpoch){if(local)uni.getFileSystemManager().unlink({filePath:local,fail:()=>{}});return false}
         if (local) {
+          await checkImage(local)
+          if(epoch!==generationEpoch)return false
           const localItem=rememberGuestMeme(local,!backgrounded,'manual',{template_key:templateKey,paths:[...imagesToUpload],texts:[...texts],args:{...args},extract_subject:!!options.extractSubject})
           lastGeneratedFile = local; generatedMeme.value = local; isGenerating.value = false
           notifyGeneration({item:localItem,image:local,owner:completionOwner})
@@ -139,7 +143,7 @@ export function useMemeGeneration(showStatusMessage) {
       console.error('生成表情包失败:', error)
       isGenerating.value = false; showPreview.value = false
       const message = /timeout/i.test(error.errMsg || error.message || '') ? '网络传输超时，请检查连接后重试；大图会自动压缩' : error.message || error.errMsg || '请稍后重试'
-      showStatusMessage && showStatusMessage(`生成失败: ${message}`)
+      showStatusMessage?.(message === violationMessage ? message : `生成失败: ${message}`)
       return false
     } finally {resumeWarmup()}
   }

@@ -12,7 +12,7 @@ from io import BytesIO
 from datetime import datetime
 from zoneinfo import ZoneInfo
 import filetype
-import httpx
+from . import content_safety
 from PIL import Image, ImageOps
 from fastapi import APIRouter, Depends, HTTPException, Response
 from fastapi.responses import FileResponse
@@ -164,6 +164,9 @@ def create_manual(params:ManualJob,user=Depends(current_user)):
         except (ValueError,binascii.Error):raise HTTPException(422,'图片必须为有效的 base64')
         raw_images=restore_upload_masks(raw_images,params.image_masks)
         raw_images=[decode_image(base64.b64encode(i).decode()) for i in raw_images]
+    content_safety.check_text([params.texts, params.args], user)
+    for raw in raw_images:
+        content_safety.check_image(raw)
     images=[base64.b64encode(i).decode() for i in raw_images]
     if sum(map(len,images))>14*1024*1024:raise HTTPException(413,'图片处理后过大，请减少图片或先裁剪')
     return enqueue('manual',{**params.model_dump(exclude={'idempotency_key','image_masks'}),'images':images},params.idempotency_key,user)
@@ -269,6 +272,12 @@ def regenerate(identifier:str,params:Regenerate,user=Depends(current_user)):
     if not path.exists():raise HTTPException(410,'旧版任务没有保留制作素材，选一个模板重新制作吧')
     payload=json.loads(path.read_text())
     if item['kind']=='manual':get_spec(payload['template_key'],user['id'])
+    if item['kind'] == 'manual':
+        content_safety.check_text([payload.get('texts'), payload.get('args')], user)
+        for data in payload['images']:
+            content_safety.check_image(base64.b64decode(data))
+    if item['kind'] == 'livegif':
+        content_safety.check_text(payload.get('text'), user)
     return enqueue(item['kind'],payload,params.idempotency_key,user)
 
 
@@ -294,17 +303,22 @@ def save_template(user_id,name,spec,operations=None,conversion_metadata=None):
 @router.post('/templates',status_code=201)
 def create_template(params:Creation,user=Depends(current_user)):
     from meme_generator.features.storage import write_guard
+    if params.publish and not params.rights_attested:raise HTTPException(422,'发布前请确认拥有素材使用及公开的权利')
+    if len(json.dumps(params.operations))>32000:raise HTTPException(413,'编辑记录过大，请重新保存')
+    if not params.name.strip():raise HTTPException(422,'请给模板起个名字')
+    spec=params.spec.model_dump()
+    if any(len(t)>200 for t in spec['defaults']):raise HTTPException(422,'默认文字最多 200 字')
+    if spec.get('frames') or spec.get('animation_asset') or any(l['type']=='face' or l.get('original_asset') for l in spec['layers']) or spec['reference_asset'] or spec['background_prepared']:raise HTTPException(422,'手动创作仅支持图片、文字和背景图层')
+    content_safety.check_text([params.name, spec['defaults'],
+                               [l.get('value') for l in spec['layers'] if l['type']=='text']], user, scene=3)
+    backgrounds=[l for l in spec['layers'] if l['type']=='asset']
+    if backgrounds:
+        if len(backgrounds)!=1 or not params.background_image:raise HTTPException(422,'请重新上传背景图')
+        background = decode_image(params.background_image)
+        content_safety.check_image(background)
     with write_guard(user['id'], len(params.background_image) + 65536, ingress=len(params.background_image) * 3 // 4, template=True):
-        if params.publish and not params.rights_attested:raise HTTPException(422,'发布前请确认拥有素材使用及公开的权利')
-        if len(json.dumps(params.operations))>32000:raise HTTPException(413,'编辑记录过大，请重新保存')
-        if not params.name.strip():raise HTTPException(422,'请给模板起个名字')
-        spec=params.spec.model_dump()
-        if any(len(t)>200 for t in spec['defaults']):raise HTTPException(422,'默认文字最多 200 字')
-        if spec.get('frames') or spec.get('animation_asset') or any(l['type']=='face' or l.get('original_asset') for l in spec['layers']) or spec['reference_asset'] or spec['background_prepared']:raise HTTPException(422,'手动创作仅支持图片、文字和背景图层')
-        backgrounds=[l for l in spec['layers'] if l['type']=='asset']
         if backgrounds:
-            if len(backgrounds)!=1 or not params.background_image:raise HTTPException(422,'请重新上传背景图')
-            backgrounds[0]['value']=asset(decode_image(params.background_image))
+            backgrounds[0]['value']=asset(background)
         # Render with the creator's avatar by default; reject invalid/overflowing layouts.
         who=creator(user['id']);sample=open_image(BytesIO(decode_image(who['avatar']))) if who['avatar'] else Image.new('RGBA',(256,256),'#ffe8c7')
         try:render(spec,[sample,sample])
@@ -344,42 +358,30 @@ def template_preview(identifier:str,user=Depends(current_user)):
     return Response(render(json.loads(row['spec']),[sample,sample],preview=True).getvalue(),media_type='image/jpeg',headers={'Cache-Control':'private, no-store'})
 
 
-_token={'value':'','expires':0}
 def moderate(row):
-    """Real WeChat content checks, fail closed on unavailable/unsupported providers."""
-    appid,secret=os.getenv('WX_APPID'),os.getenv('WX_APP_SECRET')
-    if not appid or not secret:return 'pending','内容检查暂未连接，已保存到我的模板，暂不公开'
-    m=json.loads(row['metadata']);spec=json.loads(row['spec']);db=connection()
-    try:who=db.execute('SELECT openid FROM users WHERE id=?',(row['user_id'],)).fetchone()
-    finally:db.close()
+    metadata = json.loads(row['metadata'])
+    spec = json.loads(row['spec'])
+    creator = metadata['creator']
     try:
-        with httpx.Client(timeout=15) as client:
-            if time.time()>_token['expires']:
-                result=client.get('https://api.weixin.qq.com/cgi-bin/token',params={'grant_type':'client_credential','appid':appid,'secret':secret}).json()
-                if not result.get('access_token'):return 'pending','内容检查暂不可用，模板先私藏，稍后可重试发布'
-                _token.update(value=result['access_token'],expires=time.time()+min(result.get('expires_in',7200),7000))
-            params={'access_token':_token['value']}
-            text=' '.join([row['name'],m['creator']['name'],*spec.get('defaults',[]),*[l.get('value','') for l in spec['layers'] if l['type']=='text']])
-            check=client.post('https://api.weixin.qq.com/wxa/msg_sec_check',params=params,json={'version':2,'scene':2,'openid':who['openid'],'content':text}).json()
-            if check.get('errcode')==87014 or check.get('result',{}).get('suggest') in ('risky','review'):return 'rejected','文字未通过内容检查，请修改后重新制作'
-            if check.get('errcode') in (40001,40014,42001):_token['expires']=0
-            if check.get('errcode')!=0 or check.get('result',{}).get('suggest')!='pass':return 'pending','文字检查尚未通过，已私密保存'
-            # Check original fixed artwork, avatar and the rendered sample, not just its title.
-            images=[]
-            for layer in spec['layers']:
-                if layer['type']=='asset':images.append((root()/'template_assets'/(layer['value']+'.png')).read_bytes())
-            avatar=m['creator'].get('avatar','');sample=open_image(BytesIO(decode_image(avatar))) if avatar else Image.new('RGBA',(256,256),'#ffe8c7')
-            if avatar:images.append(decode_image(avatar))
-            images.append(render(spec,[sample,sample]).getvalue())
-            for raw in images:
-                with open_input_image(BytesIO(raw)) as image:
-                    image.thumbnail((740,1000));output=BytesIO();image.convert('RGB').save(output,'JPEG',quality=80)
-                check=client.post('https://api.weixin.qq.com/wxa/img_sec_check',params=params,files={'media':('template.jpg',output.getvalue(),'image/jpeg')}).json()
-                if check.get('errcode')==87014:return 'rejected','图片未通过内容检查，模板暂不公开'
-                if check.get('errcode') in (40001,40014,42001):_token['expires']=0
-                if check.get('errcode')!=0:return 'pending','图片检查尚未通过，已保存到我的模板，可稍后重试发布'
-        return 'published','检查通过，已经加入模板仓库'
-    except (httpx.HTTPError,ValueError,KeyError,OSError):return 'pending','内容检查暂时繁忙，已私密保存，稍后可重试发布'
+        content_safety.check_text([row['name'], creator['name'], spec.get('defaults', []),
+                                   [layer.get('value', '') for layer in spec['layers'] if layer['type'] == 'text']],
+                                  {'id': row['user_id']}, scene=3)
+        for layer in spec['layers']:
+            if layer['type'] == 'asset':
+                content_safety.check_image((root()/'template_assets'/(layer['value']+'.png')).read_bytes())
+        sample = Image.new('RGBA', (256, 256), '#ffe8c7')
+        if creator.get('avatar'):
+            raw = decode_image(creator['avatar'])
+            content_safety.check_image(raw)
+            sample = open_image(BytesIO(raw))
+        content_safety.check_image(render(spec, [sample, sample]).getvalue())
+    except HTTPException as exc:
+        if exc.detail == content_safety.VIOLATION:
+            return 'rejected', content_safety.VIOLATION
+        return 'pending', content_safety.UNAVAILABLE
+    except (ValueError, KeyError, OSError):
+        return 'pending', content_safety.UNAVAILABLE
+    return 'published', '已加入模板仓库'
 
 
 def publish_owned(identifier,user):
@@ -413,6 +415,7 @@ def publish_template(identifier:str,params:PublishRequest,user=Depends(current_u
 def create_ai_template(params:AIRequest,user=Depends(current_user)):
     if not params.rights_attested:raise HTTPException(422,'请确认你有权制作并发布这张表情图')
     raw=decode_image(params.image)
+    content_safety.check_image(raw)
     return enqueue('template',{'image':base64.b64encode(raw).decode()},params.idempotency_key,user)
 
 
@@ -441,6 +444,7 @@ def work_one():
             if job['kind']=='livegif':
                 from .livegif import render_job
                 output=render_job(payload,job['user_id'])
+                content_safety.check_image(output)
                 directory=root()/'studio_results';directory.mkdir(exist_ok=True);write_bytes(directory/job['id'],output,job['user_id'])
                 message='动图已经活起来啦！';status='completed'
             elif job['kind']=='manual':
@@ -469,9 +473,10 @@ def work_one():
                         status='completed';message='已识别为私有草稿，请在管理素材中校对文字和布局后申请发布'
                     else:
                         published=publish_owned(result,{'id':job['user_id']})
-                        status='completed';message='模板识别完成，'+published['message']
+                        status='completed' if published['status']=='published' else 'needs_manual'
+                        message=published['message']
             else:
-                published=publish_owned(payload['template_id'],{'id':job['user_id']});result=payload['template_id'];status='completed';message=published['message']
+                published=publish_owned(payload['template_id'],{'id':job['user_id']});result=payload['template_id'];status='completed' if published['status']=='published' else 'failed';message=published['message']
         except Exception as error:
             status='needs_manual' if job['kind']=='template' else 'failed'
             message='未能可靠识别，次数已退回；可改用手动创作（不会自动公开）' if job['kind']=='template' else '这次没出炉，请检查素材和文字后重试'

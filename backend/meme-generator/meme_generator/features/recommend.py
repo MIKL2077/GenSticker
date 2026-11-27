@@ -73,6 +73,8 @@ async def upload(file: UploadFile = File(...), subject_selected:bool=Form(defaul
         raise HTTPException(503, "照片处理繁忙，请稍后重试")
     async with normalization_slots:
         normalized = await asyncio.to_thread(normalize, raw)
+        from .content_safety import check_image
+        await asyncio.to_thread(check_image, normalized)
     with write_guard(user['id'], len(normalized) + 65536, ingress=len(raw),photo=True):
         identifier = uuid.uuid4().hex
         db = connect()
@@ -126,7 +128,9 @@ async def detect_subjects(request:Request,file:UploadFile=File(...),fast:bool=Fo
     raw=await file.read(3*1024*1024+1)
     if normalization_slots.locked():raise HTTPException(503,'主体检测繁忙，可先手动框选')
     def detect():
+        from .content_safety import check_image
         normalized=normalize(raw)
+        check_image(normalized)
         with open_image(BytesIO(normalized)) as image:
             from .portrait import candidate_boxes, _foreground_slot
             candidates=candidate_boxes(image,fast=True) if fast else candidate_boxes(image)
@@ -253,6 +257,11 @@ def create(params: CreateJob, user=Depends(current_user)):
                     (asset_id, user["id"], stamp - 86400),
                 ).fetchone()
                 if not asset:
+                    raise HTTPException(404, "照片不存在或已过期，请重新上传")
+                from .content_safety import check_image
+                try:
+                    check_image(Path(asset["path"]).read_bytes())
+                except FileNotFoundError:
                     raise HTTPException(404, "照片不存在或已过期，请重新上传")
                 if db.execute(
                     "SELECT 1 FROM jobs WHERE user_id=? AND status IN ('queued','running')",

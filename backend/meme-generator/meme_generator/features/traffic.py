@@ -77,6 +77,8 @@ def new_work(method, path):
             "/images/subject",
             "/images/subject-file",
             "/images/wechat-export",
+            "/content/image",
+            "/content/text",
         }
         or path.startswith("/studio/jobs/")
         and path.endswith("/regenerate")

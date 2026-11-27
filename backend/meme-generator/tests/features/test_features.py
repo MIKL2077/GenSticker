@@ -38,6 +38,11 @@ class FeatureTests(unittest.TestCase):
         db.close();self.assertEqual(self.client.get(url).status_code,410)
 
     def setUp(self):
+        # These workflow fixtures use private test accounts and an offline provider.
+        provider = patch('meme_generator.features.content_safety._check')
+        provider.start(); self.addCleanup(provider.stop)
+        provider = patch('meme_generator.features.content_safety.check_text')
+        provider.start(); self.addCleanup(provider.stop)
         self.limits = patch.multiple(recommend, USER_LIMIT=3, GLOBAL_LIMIT=100)
         self.limits.start()
         self.addCleanup(self.limits.stop)

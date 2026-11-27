@@ -1,3 +1,4 @@
+import {checkImage} from '@/services/contentSafety'
 import {holdBackgroundWork} from '@/services/backgroundActivity'
 // Open the native picker immediately. Model initialization, image decoding and
 // compression belong after selection, never on this user-gesture path.
@@ -13,10 +14,21 @@ export function choosePhotos(options={}) {
   timing={api:modern?'chooseMedia':'chooseImage',invokeMs:null,callbackMs:null}
   const sample=timing
   const done=()=>{resume();opening=false;sample.callbackMs=Date.now()-start}
-  const success=result=>{
-    done()
+  const success=async result=>{
     const paths=modern?(result.tempFiles||[]).map(file=>file.tempFilePath):(result.tempFilePaths||[])
-    if(paths.length)options.success?.({...result,tempFilePaths:paths})
+    if (!paths.length) { done(); return }
+    uni.showLoading({title:'正在检查图片',mask:true})
+    let failure
+    try {
+      for (const path of paths) await checkImage(path)
+    } catch (error) { failure=error }
+    finally { uni.hideLoading(); done() }
+    if (failure) {
+      uni.showModal({title:'提示',content:failure.message,showCancel:false})
+      options.fail?.(failure)
+      return
+    }
+    options.success?.({...result,tempFilePaths:paths})
   }
   const fail=error=>{done();options.fail?.(error)}
   try {

@@ -76,6 +76,8 @@ from meme_generator.features.traffic import TrafficBudget
 app.add_middleware(TrafficBudget)
 from meme_generator.features.moderation import AvailabilityGuard
 app.add_middleware(AvailabilityGuard)
+from meme_generator.features import content_safety
+app.include_router(content_safety.router)
 app.include_router(account_router)
 from meme_generator.features.share import router as share_router
 app.include_router(share_router)
@@ -139,6 +141,7 @@ async def subject_preview(params: SubjectPreviewRequest, request: Request):
         raise HTTPException(status_code=422, detail='图片格式无效，请重新选择')
     if len(raw) > 8 * 1024 * 1024:
         raise HTTPException(status_code=413, detail='图片过大，先缩小后再试')
+    await asyncio.to_thread(content_safety.check_image, raw)
     started=time.perf_counter()
     identity=actor(request)
     content=subject_cache.get(subject_key(identity,raw,'mask' if params.delivery=='mask' else 'subject'))
@@ -195,6 +198,11 @@ async def generate_json(key: str, params: GenerateRequest, request: Request):
     except ValidationError as e:
         raise HTTPException(status_code=422, detail=str(e))
     from meme_generator.features.popularity import record, actor
+    await asyncio.to_thread(content_safety.check_text, [params.texts, params.args], request)
+    from meme_generator.features.upload_images import restore_upload_masks
+    images = await asyncio.to_thread(restore_upload_masks, images, params.image_masks)
+    for raw in images:
+        await asyncio.to_thread(content_safety.check_image, raw)
     identity = actor(request)
     cache_key = hashlib.sha256(json.dumps([identity, key, loaded_versions.get(key, 1), params.images, params.image_masks, params.texts, model_dump(args),params.extract_subject],sort_keys=True).encode()).hexdigest()
     cacheable = key.startswith('auto_') or key in {'always','petpet','my_friend','look_flat','look_this_icon'}
@@ -207,8 +215,6 @@ async def generate_json(key: str, params: GenerateRequest, request: Request):
     started = time.perf_counter()
     async with generation_slots:
         try:
-            from meme_generator.features.upload_images import restore_upload_masks
-            images=await run_sync(restore_upload_masks)(images,params.image_masks)
             if params.extract_subject:images=await run_sync(prepare_inputs)(images,identity)
             result = await run_sync(meme)(images=images, texts=params.texts, args=model_dump(args))
         except MemeGeneratorException as e:
@@ -288,6 +294,9 @@ def register_router(meme: Meme):
         texts = [text for text in texts if text]
 
         assert isinstance(args, args_model)
+        for raw in imgs:
+            await asyncio.to_thread(content_safety.check_image, raw)
+        await asyncio.to_thread(content_safety.check_text, [texts, model_dump(args, exclude_unset=True)], request)
 
         try:
             from meme_generator.features.catalog import refresh

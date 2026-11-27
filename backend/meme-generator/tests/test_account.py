@@ -20,6 +20,9 @@ class Provider:
 
 class AccountTests(unittest.TestCase):
     def setUp(self):
+        # These workflow fixtures use private test accounts and an offline provider.
+        provider = patch('meme_generator.features.content_safety._check')
+        provider.start(); self.addCleanup(provider.stop)
         self.directory = tempfile.TemporaryDirectory()
         self.environment = patch.dict(os.environ, {'GENSTICKER_STATE_DIR': self.directory.name, 'WX_APPID': 'test', 'WX_APP_SECRET': 'test'})
         self.environment.start()

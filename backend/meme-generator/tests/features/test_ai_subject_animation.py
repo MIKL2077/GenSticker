@@ -12,6 +12,9 @@ from meme_generator.features.animation import save_result_files
 
 class SubjectAnimationTests(unittest.TestCase):
     def setUp(self):
+        # These workflow fixtures use private test accounts and an offline provider.
+        provider = patch('meme_generator.features.content_safety._check')
+        provider.start(); self.addCleanup(provider.stop)
         self.temp=tempfile.TemporaryDirectory();self.env=patch.dict(os.environ,{'GENSTICKER_STATE_DIR':self.temp.name,'GENSTICKER_BOOTSTRAP_SEEDS':'0'});self.env.start();self.owner='fixture'
         app=FastAPI();app.include_router(recommend.router);app.dependency_overrides[current_user]=lambda:{'id':self.owner};self.client=TestClient(app)
         buffer=BytesIO();Image.new('RGB',(320,240),'red').save(buffer,'JPEG');self.photo=buffer.getvalue()

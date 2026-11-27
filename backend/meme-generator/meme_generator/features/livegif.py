@@ -22,6 +22,8 @@ async def save_result(file:UploadFile=File(...),idempotency_key:str=Form(min_len
     raw=await file.read(MAX_GIF_BYTES+1)
     if len(raw)>MAX_GIF_BYTES:raise HTTPException(413,'成品需要压缩到 500 KB 以内')
     from asyncio import to_thread
+    from .content_safety import check_image
+    await to_thread(check_image, raw)
     return await to_thread(prepare_result,raw,idempotency_key,user)
 
 def prepare_result(raw,idem,user):
@@ -112,6 +114,8 @@ def prepare(raw,user):
             if not .08<=duration<=1800:raise HTTPException(422,'请选择 30 分钟以内的视频')
             poster=directory()/(identifier+'.jpg')
             run(['ffmpeg','-nostdin','-v','error','-threads','2','-protocol_whitelist','file,pipe','-i',str(path),'-frames:v','1','-vf','scale=640:640:force_original_aspect_ratio=decrease','-y',str(poster)])
+            from .content_safety import check_image
+            check_image(poster.read_bytes())
             with open_image(poster) as image:width,height=image.size
             meta={'user_id':user,'created':time.time(),'duration':duration,'width':width,'height':height}
             (directory()/(identifier+'.json')).write_text(json.dumps(meta))
@@ -151,6 +155,8 @@ class LiveJob(BaseModel):
 
 @router.post('/jobs',status_code=201)
 def create(params:LiveJob,user=Depends(current_user)):
+    from .content_safety import check_text
+    check_text(params.text, user)
     meta=own(params.asset_id,user['id'])
     if params.start>=meta['duration']:raise HTTPException(422,'起始时间已经超出视频长度')
     from .store import connect

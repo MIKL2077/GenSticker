@@ -12,6 +12,9 @@ api = importlib.import_module('meme_generator.app')
 
 class SubjectPreviewTests(unittest.TestCase):
     def setUp(self):
+        # These workflow fixtures use private test accounts and an offline provider.
+        provider = patch('meme_generator.features.content_safety._check')
+        provider.start(); self.addCleanup(provider.stop)
         self.client = TestClient(api.app)
         api.subject_cache.items.clear()
         api.subject_cache.bytes = 0

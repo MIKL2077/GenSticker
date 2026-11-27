@@ -5,6 +5,7 @@ onShareAppMessage(()=>shareCard())
 import GenerationNotice from '@/components/GenerationNotice.vue'
 import FirstUseGuide from '@/components/FirstUseGuide.vue'
 import {ref,computed,watch} from 'vue'
+import {choosePhotos} from '@/services/photoPicker'
 import {onShow,onUnload,onShareAppMessage} from '@dcloudio/uni-app'
 import ImageEditor from '@/components/ImageEditor.vue'
 import UiIcon from '@/components/UiIcon.vue'
@@ -33,8 +34,11 @@ const addText=()=>{if(layers.value.filter(l=>l.type==='text').length>=2){error.v
 const removeLayer=()=>{layers.value.splice(selected.value,1);selected.value=layers.value.length-1;record('remove-layer')}
 const font=delta=>{selectedLayer.value.font_size=Math.min(100,Math.max(10,selectedLayer.value.font_size+delta));record('font-size')}
 const setColor=color=>{backgroundColor.value=color;record('canvas-color')}
-const chooseBackground=()=>{if(busy.value)return;const owner=session.value?.profile?.id;uni.chooseImage({count:1,sizeType:['compressed'],success:r=>{if(owner!==session.value?.profile?.id)return;clearBackgroundEdits();backgroundOriginal=r.tempFilePaths[0];background.value=backgroundOriginal;backgroundEditor.value=true;record('background-image')}})}
-const chooseAI=()=>uni.chooseImage({count:1,sizeType:['compressed'],success:r=>{aiPhoto.value=r.tempFilePaths[0];aiKey=uniqueKey();error.value=''}})
+const chooseBackground=()=>{if(busy.value)return;const owner=session.value?.profile?.id;choosePhotos({count:1,sizeType:['compressed'],success:r=>{if(owner!==session.value?.profile?.id)return;clearBackgroundEdits();backgroundOriginal=r.tempFilePaths[0];background.value=backgroundOriginal;backgroundEditor.value=true;record('background-image')}})}
+const chooseAI=()=>{
+ const owner=session.value?.profile?.id
+ choosePhotos({count:1,success:r=>{if(owner!==session.value?.profile?.id)return;aiPhoto.value=r.tempFilePaths[0];aiKey=uniqueKey();error.value=''}})
+}
 const login=async()=>{try{await account.loginWeChat();loadQuota()}catch(e){error.value=e.message}}
 const loadQuota=()=>{const owner=session.value?.profile?.id;if(owner)templateQuota().then(q=>{if(owner===session.value?.profile?.id)quota.value=q}).catch(()=>{})};onShow(loadQuota)
 watch(()=>session.value?.profile?.id,(next,old)=>{if(old&&next!==old){clearBackgroundEdits();busy.value=false;background.value='';aiPhoto.value='';resultPreview.value='';success.value='';rights.value=false;aiRights.value=false;name.value='我的专属梗';layers.value=[{uid:uid++,type:'subject',box:[76,30,360,350],fit:'contain'},{uid:uid++,type:'text',box:[24,398,464,88],value:'今天也要快乐整活',font_size:36,color:'#222222',align:'center'}];selected.value=1;operations.splice(0);error.value='账号已切换，请重新选取素材'}})

@@ -81,6 +81,8 @@ def export_image(params: ExportRequest):
     try:
         try:
             raw = base64.b64decode(params.image, validate=True)
+            from .content_safety import check_image
+            check_image(raw)
             content, mime = adapt(raw)
         except (ValueError, binascii.Error, OSError, Image.DecompressionBombError):
             raise HTTPException(

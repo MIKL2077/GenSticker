@@ -172,6 +172,10 @@ def update_profile(params: ProfileRequest, user=Depends(current_user)):
                 avatar = base64.b64encode(output.getvalue()).decode()
         except (ValueError, binascii.Error, UnidentifiedImageError, OSError, Image.DecompressionBombError):
             raise HTTPException(422, '头像无效，请重新选择')
+    from .features import content_safety
+    content_safety.check_text([name], user, scene=1)
+    if avatar:
+        content_safety.check_image(raw)
     db = connection()
     try:
         with db:

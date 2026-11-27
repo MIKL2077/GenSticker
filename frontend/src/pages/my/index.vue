@@ -23,6 +23,7 @@ import AccountActionCard from '@/components/AccountActionCard.vue'
 import {onShow,onHide,onShareAppMessage} from '@dcloudio/uni-app'
 import BottomTabs from '@/components/BottomTabs.vue'
 import {useLibrary} from '@/composables/useLibrary'
+import {checkImage} from '@/services/contentSafety'
 import UiIcon from '@/components/UiIcon.vue'
 import {unreadCount,refreshUnread,preloadStudioQueue} from '@/services/studioService'
 import {openRecommend} from '@/services/navigation'
@@ -40,9 +41,9 @@ export default{components: { GenerationNotice, FirstUseGuide,BottomTabs,UiIcon,D
  const openAI=()=>{if(!account.session.value){nextDestination='recommend';login();return}openRecommend()}
  onShow(()=>{sceneActive.value=true;refreshUnread();preloadStudioQueue().catch(()=>{});uni.hideTabBar({animation:false,fail:()=>{}});account.syncLibrary();if(!account.session.value)account.prefetchLogin().catch(()=>{});if(uni.getStorageSync('gensticker.open-recommend')){uni.removeStorageSync('gensticker.open-recommend');nextDestination='recommend';if(account.session.value)continueToDestination();else login()}})
  const saveProfile=async()=>{if(submitting.value)return;const name=nickname.value.trim();if(!name){loginError.value='写个昵称再保存吧';return}submitting.value=true;loginError.value='';try{await account.saveProfile(name,chosenAvatar.value);profileVisible.value=false;uni.showToast({title:'资料已更新',icon:'success'})}catch(e){loginError.value=e.message || '资料保存失败，请重试'}finally{submitting.value=false}}
- const openPrivacy=()=>{if(typeof wx!=='undefined'&&wx.openPrivacyContract){wx.openPrivacyContract({fail:()=>uni.showToast({title:'平台隐私指引尚未配置，请联系维护者',icon:'none'})});return}uni.showModal({title:'数据与隐私',content:'图片用于制作表情；模型在服务器运行。发布模板需微信内容检查。可在管理素材与账号中删除数据。正式隐私指引需由运营者在微信平台配置。',showCancel:false})}
+ const openPrivacy=()=>{if(typeof wx!=='undefined'&&wx.openPrivacyContract){wx.openPrivacyContract({fail:()=>uni.showToast({title:'平台隐私指引尚未配置，请联系维护者',icon:'none'})});return}uni.showModal({title:'数据与隐私',content:'选取的图片、昵称、配文和待分享的图片会提交微信内容安全接口检查。图片用于在本机或服务器制作表情。可在管理素材与账号中删除数据。正式隐私指引需由运营者在微信平台配置。',showCancel:false})}
  const signOut=()=>{if(submitting.value || account.loggingIn.value)return;profileVisible.value=false;nextDestination='';uni.removeStorageSync('gensticker.open-recommend');account.logout();loginError.value='';uni.showToast({title:'已退出登录',icon:'none'})}
- return{sceneActive,unreadCount,...account,profileVisible,nickname,chosenAvatar,loginError,submitting,login,showProfile,saveProfile,openLibrary,openAI,openQueue,signOut,openPrivacy,profileAction:()=>account.session.value?showProfile():login(),chooseAvatar:e=>chosenAvatar.value=e.detail.avatarUrl,onNickname:e=>nickname.value=e.detail.value}
+ return{sceneActive,unreadCount,...account,profileVisible,nickname,chosenAvatar,loginError,submitting,login,showProfile,saveProfile,openLibrary,openAI,openQueue,signOut,openPrivacy,profileAction:()=>account.session.value?showProfile():login(),chooseAvatar:async e=>{const path=e.detail.avatarUrl,owner=account.session.value?.profile?.id;try{await checkImage(path);if(owner===account.session.value?.profile?.id)chosenAvatar.value=path}catch(err){uni.showModal({title:'提示',content:err.message,showCancel:false})}},onNickname:e=>nickname.value=e.detail.value}
 }}
 </script>
 <style scoped>

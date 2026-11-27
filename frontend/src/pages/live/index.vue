@@ -53,6 +53,7 @@ import VideoCropper from '@/components/VideoCropper.vue'
 import BottomTabs from '@/components/BottomTabs.vue'
 import UiIcon from '@/components/UiIcon.vue'
 import PreviewModal from '@/components/PreviewModal.vue'
+import {checkImage,checkText} from '@/services/contentSafety'
 import {shareOriginalImage} from '@/services/wechatSharing'
 const keyboardHeight=ref(0),showPreview=ref(false),resultPath=ref(''),captionStyle=ref({x:.5,y:.82,size:.1,color:'#ffffff',background:'none',bold:true})
 const textColors=['#ffffff','#263f48','#ff4b55','#ffb52e','#00b578','#1890ff']
@@ -112,15 +113,18 @@ const generate=async()=>{
   pendingLocal=localJob
   updateLocalResult(localJob.id,{editDraft:{...options,mediaPath:mediaPath.value,source:{...source.value}}},owner)
   progressText.value='正在本机准备动态画面…'
+  await checkText([options.text])
   const preparedSource=await prepareLocalSource(mediaPath.value,source.value,crop.value)
   if(!alive())return
   if(supportsLocalGif()){
    if(!preparedSource.nativeUnavailable)try{
     const result=await renderLocalGif(preparedSource.path,{...options,sequential:preparedSource.sequential},value=>{if(alive())progressText.value='本机制作 '+value+'%'},()=>!alive())
     if(!alive())return
+    await checkImage(result.path)
+    if(!alive())return
     updateLocalResult(localJob.id,{status:'completed',localPath:result.path,message:'本机已完成，可保存分享；正在同步'},owner)
     postedJob={...localJob,resultPath:result.path};finishResult(result.path,{id:localJob.id,localPath:result.path});syncLocalLiveResults().catch(()=>{});return
-   }catch(e){if(!alive())return;progressText.value='正在切换后台制作…'}
+   }catch(e){if(!alive())return;if(e.contentSafety)throw e;progressText.value='正在切换后台制作…'}
   }
   if(!alive())return
   if(!asset||assetOwner!==owner){

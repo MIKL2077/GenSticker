@@ -16,6 +16,11 @@ from meme_generator.features import studio, lifecycle, storage, catalog
 
 class RemediationTests(unittest.TestCase):
     def setUp(self):
+        # These workflow fixtures use private test accounts and an offline provider.
+        provider = patch('meme_generator.features.content_safety._check')
+        provider.start(); self.addCleanup(provider.stop)
+        provider = patch('meme_generator.features.content_safety.check_text')
+        provider.start(); self.addCleanup(provider.stop)
         self.temp = tempfile.TemporaryDirectory()
         self.env = patch.dict(
             os.environ,

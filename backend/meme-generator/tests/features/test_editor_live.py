@@ -16,6 +16,11 @@ from meme_generator.features import studio, editor, livegif, recommend
 
 class EditorLiveTests(unittest.TestCase):
     def setUp(self):
+        # These workflow fixtures use private test accounts and an offline provider.
+        provider = patch('meme_generator.features.content_safety._check')
+        provider.start(); self.addCleanup(provider.stop)
+        provider = patch('meme_generator.features.content_safety.check_text')
+        provider.start(); self.addCleanup(provider.stop)
         self.directory=tempfile.TemporaryDirectory()
         self.env=patch.dict(os.environ,{'GENSTICKER_STATE_DIR':self.directory.name,'GENSTICKER_BOOTSTRAP_SEEDS':'0'});self.env.start()
         db=account.connection()
