@@ -9,7 +9,7 @@ const source = fs.readFileSync(path.join(__dirname, '../src/composables/useMemeG
 
 async function verify() {
   const requests = [], writes = [], shares = [], statuses = []
-  const context = {holdBackgroundWork:()=>()=>{},notifyGeneration:()=>{},noticeIdentity:()=>'guest',writeOwnedFile:async(filePath,data)=>{writes.push({filePath,data})},
+  const context = {checkImage:async()=>{},checkText:async()=>{},violationMessage:'所发布内容含违规信息',holdBackgroundWork:()=>()=>{},notifyGeneration:()=>{},noticeIdentity:()=>'guest',writeOwnedFile:async(filePath,data)=>{writes.push({filePath,data})},
     ref: value => ({ value }),
     rememberGuestMeme:()=>{},
     visitorHeaders: () => ({ 'X-Gensticker-Visitor': 'test-visitor-123456789' }),
@@ -53,11 +53,11 @@ async function verify() {
   })
   assert.equal(writes[0].data.byteLength, 8)
   assert.match(app.generatedMeme.value, /^\/sandbox\/generated_meme_\d+\.png$/)
-  app.shareMeme()
+  app.shareMeme();await new Promise(setImmediate)
   assert.equal(shares[0].path, app.generatedMeme.value)
   let directShare
   context.wx={getEnterOptionsSync:()=>({apiCategory:'chatTool'}),shareEmojiToGroup:o=>{directShare=o}}
-  app.shareMeme();assert.equal(directShare.imagePath,app.generatedMeme.value)
+  app.shareMeme();await new Promise(setImmediate);assert.equal(directShare.imagePath,app.generatedMeme.value)
   context.wx=undefined
   await app.generateFromTemplate('text_only', [], ['你好'])
   assert.equal(requests[1].data.images.length, 0)

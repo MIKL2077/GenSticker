@@ -12,12 +12,15 @@ async function verify(){
  assert.ok(!removed.some(p=>/my-photo|avatar|active|material|kept/.test(p)),'originals, active editor outputs and current queue results survive cleanup')
  await c.writeOwnedFile('/user/gensticker_edit_new.png',new ArrayBuffer(10));assert.equal(attempts,2,'quota failure cleans owned files and retries once')
  removed.length=0;await c.trimOwnedFiles({materials:true});assert.ok(removed.some(p=>p.includes('material_')))
- const actions=[],share={uni:{setClipboardData:o=>o.success()},wx:{showShareImageMenu:o=>actions.push(['menu',o]),getEnterOptionsSync:()=>({apiCategory:'default'}),shareEmojiToGroup:o=>actions.push(['emoji',o])}}
+ const actions=[],share={checkImage:async()=>{},uni:{setClipboardData:o=>o.success()},wx:{showShareImageMenu:o=>actions.push(['menu',o]),getEnterOptionsSync:()=>({apiCategory:'default'}),shareEmojiToGroup:o=>actions.push(['emoji',o])}}
  vm.createContext(share);vm.runInContext(read('services/wechatSharing.js'),share)
- share.shareOriginalImage('/result.png');assert.equal(actions[0][0],'menu');assert.equal(actions[0][1].needShowEntrance,false)
- share.wx.getEnterOptionsSync=()=>({apiCategory:'chatTool'});share.shareOriginalImage('/result.gif');assert.equal(actions[1][0],'emoji')
+ share.shareOriginalImage('/result.png');await new Promise(setImmediate);assert.equal(actions[0][0],'menu');assert.equal(actions[0][1].needShowEntrance,false)
+ share.wx.getEnterOptionsSync=()=>({apiCategory:'chatTool'});share.shareOriginalImage('/result.gif');await new Promise(setImmediate);assert.equal(actions[1][0],'emoji')
  actions[1][1].fail({errMsg:'cancel'});assert.equal(actions.length,2,'cancel must never reopen another sharing menu')
  actions[1][1].fail({errMsg:'not supported'});assert.equal(actions[2][0],'menu','unsupported direct sharing falls back to the native image menu')
+ let rejection;share.checkImage=async()=>{throw Error('所发布内容含违规信息')}
+ await share.shareOriginalImage('/denied.png',message=>rejection=message)
+ assert.equal(rejection,'所发布内容含违规信息');assert.equal(actions.length,3)
  console.log('PASS cache quota retry, original/active/queue preservation, native image sharing and cancellation')
 }
 verify().catch(e=>{console.error(e);process.exitCode=1})
