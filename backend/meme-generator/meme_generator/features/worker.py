@@ -13,7 +13,27 @@ from .vision import warmup, process, PROCESSOR_VERSION
 from ..manager import get_meme
 
 
-def claim():
+def wait_for_work(db):
+    """Wake on committed jobs, with a one-second bound for maintenance and recovery."""
+    # Compare data_version on the same connection outside the claim transaction.
+    deadline = time.monotonic() + 1
+    seen = None
+    while True:
+        revision = db.execute("PRAGMA data_version").fetchone()[0]
+        if seen != revision:
+            if db.execute(
+                "SELECT EXISTS(SELECT 1 FROM jobs WHERE status='queued') "
+                "OR EXISTS(SELECT 1 FROM studio_jobs WHERE status='queued')"
+            ).fetchone()[0]:
+                return
+            seen = revision
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return
+        time.sleep(min(.08, remaining))
+
+
+def claim(*, wait_if_idle=False):
     db = connect()
     stamp = time.time()
     try:
@@ -42,18 +62,22 @@ def claim():
             row = db.execute(
                 "SELECT * FROM jobs WHERE status='queued' ORDER BY created LIMIT 1"
             ).fetchone()
-            if not row:
-                return None
-            db.execute(
-                "UPDATE jobs SET status='running',attempts=attempts+1,lease=?,updated=?,message='正在提取主体并匹配模板' WHERE id=?",
-                (stamp + 300, stamp, row["id"]),
-            )
-        return dict(row)
+            if row:
+                db.execute(
+                    "UPDATE jobs SET status='running',attempts=attempts+1,lease=?,updated=?,message='正在提取主体并匹配模板' WHERE id=?",
+                    (stamp + 300, stamp, row["id"]),
+                )
+        if row:
+            return dict(row)
+        if wait_if_idle:
+            wait_for_work(db)
+        return None
     finally:
         db.close()
 
 
-def candidates(job, analysis):
+def candidates(job, analysis, *, summaries=False):
+    pool = None
     db = connect()
     try:
         preference = db.execute(
@@ -74,15 +98,25 @@ def candidates(job, analysis):
         latest = db.execute("SELECT id FROM jobs WHERE user_id=? AND id!=? AND status='completed' ORDER BY created DESC LIMIT 1", (job['user_id'],job['id'])).fetchone()
         if latest:
             previous.update(r['key'] for r in db.execute('SELECT key FROM results WHERE job_id=?',(latest['id'],)))
+        if summaries:
+            # Ranking only needs to distinguish native and authored templates.
+            # Keep multi-megabyte animation specs out of the candidate list.
+            pool = [dict(row) for row in db.execute(
+                "SELECT id,key,version,fingerprint,metadata,COALESCE(spec != '',0) AS has_spec "
+                "FROM templates WHERE status='published'"
+            )]
     finally:
         db.close()
     from .popularity import snapshot
     global_heat = snapshot()
     available = []
-    from .recommendation import exclusion_reason
-    for row in rows():
+    from .recommendation import metadata_exclusion
+    if pool is None:
+        pool = rows()
+    for row in pool:
         m = json.loads(row["metadata"])
-        if exclusion_reason(row, analysis.get('subject', 'unknown')) is not None:
+        has_spec = row['has_spec'] if summaries else bool(row.get('spec'))
+        if metadata_exclusion(row['key'], m, has_spec, analysis.get('subject', 'unknown')) is not None:
             continue
         tags = m["tags"]
         score = sum(weights.get(t, 0) for t in tags)
@@ -114,6 +148,55 @@ def candidates(job, analysis):
     return ordered
 
 
+def render_candidates(db, choices, used):
+    """Load just the assigned specs. Never mix a ranked version with a newer recipe."""
+    for row in choices:
+        if row['key'] in used:
+            continue
+        if 'spec' in row:
+            yield row
+            continue
+        selected = db.execute(
+            "SELECT * FROM templates WHERE id=? AND key=? AND version=? AND fingerprint=? "
+            "AND status='published'",
+            (row['id'], row['key'], row['version'], row['fingerprint']),
+        ).fetchone()
+        if selected is not None:
+            yield dict(selected)
+
+
+
+def render_batches(done, remaining):
+    """Fix slot assignments before giving the shortest timeline a head start."""
+    available = (slot for slot in range(9) if slot not in done)
+    planned = list(zip(available, remaining))
+    if not done and len(planned) > 1:
+        earliest = min(planned, key=lambda item: (item[1].get('spec') or '').count('"duration_ms"'))
+        planned.remove(earliest)
+        yield [earliest]
+    if planned:
+        yield planned
+    while len(done) < 9:
+        retries = list(zip((slot for slot in range(9) if slot not in done), remaining))
+        if not retries:
+            break
+        yield retries
+
+
+def save_subject(processed, raw, analysis_file, analysis, user_id):
+    """Admit both fresh cache files together, keeping the metadata last."""
+    from .storage import write_bytes, write_guard
+
+    details = json.dumps(analysis, ensure_ascii=False).encode()
+    if processed.exists() or analysis_file.exists():
+        # A retry or model upgrade may overwrite rather than add a file.
+        write_bytes(processed, raw, user_id)
+        write_bytes(analysis_file, details, user_id)
+        return
+    with write_guard(user_id, len(raw) + len(details), files=2):
+        processed.write_bytes(raw)
+        analysis_file.write_bytes(details)
+
 
 def run_job(job):
     db = connect()
@@ -133,24 +216,23 @@ def run_job(job):
             processed.is_file()
             and cached_analysis.get("processor_version") == PROCESSOR_VERSION
         ):
-            subject = open_image(processed).convert("RGBA")
+            raw = processed.read_bytes()
+            with open_image(BytesIO(raw)) as cached_subject:
+                subject = cached_subject.convert("RGBA")
             analysis = cached_analysis
         else:
             subject, analysis = process(asset["path"],subject_selected=True) if Path(asset["path"]).stem.endswith(".selected") else process(asset["path"])
-            from .storage import write_bytes
-            prepared=BytesIO();subject.save(prepared,"PNG")
-            write_bytes(processed,prepared.getvalue(),job["user_id"])
-            write_bytes(analysis_file,json.dumps(analysis,ensure_ascii=False).encode(),job["user_id"])
-        buf = BytesIO()
-        subject.save(buf, "PNG")
-        raw = buf.getvalue()
+            prepared = BytesIO()
+            subject.save(prepared, "PNG")
+            raw = prepared.getvalue()
+            save_subject(processed, raw, analysis_file, analysis, job["user_id"])
         with db:
             db.execute(
                 "UPDATE jobs SET analysis=? WHERE id=?",
                 (json.dumps(analysis, ensure_ascii=False), job["id"]),
             )
         refresh()
-        choices = candidates(job, analysis)
+        choices = candidates(job, analysis, summaries=True)
         directory = root() / "private" / job["user_id"] / job["id"]
         directory.mkdir(parents=True, exist_ok=True)
         # Reuse completed slots after crash recovery; no second quota reservation.
@@ -162,16 +244,16 @@ def run_job(job):
         # One transient portrait per nine-result job, shared read-only by the
         # two rendering threads. No photo/landmark result enters a global cache.
         import threading
-        fusion_inputs={};fusion_lock=threading.Lock()
+        fusion_inputs = {'worker_preview': True}
+        fusion_lock = threading.Lock()
 
         def render_one(slot, row):
+            from .expression_runtime import prepared_portrait, shared_inputs
+
             metadata = json.loads(row["metadata"])
+            if metadata.get('expression_policy', {}).get('supported_regions', 0):
+                prepared_portrait(subject, 0, fusion_inputs)
             if row["spec"]:
-                if metadata.get('expression_policy',{}).get('supported_regions',0):
-                    with fusion_lock:
-                        if ('expression',0) not in fusion_inputs:
-                            from .expression_runtime import prepare
-                            fusion_inputs[('expression',0)]=prepare(subject)
                 if metadata.get('compositing_method')=='cpu-character-v1' and fusion_inputs.get(('expression',0)) is None:
                     with fusion_lock:
                         if 0 not in fusion_inputs:
@@ -183,11 +265,6 @@ def run_job(job):
                     metadata.get("default_texts", []), face_blend="replace", _fusion_inputs=fusion_inputs,
                 )
             else:
-                from .expression_runtime import shared_inputs, prepare
-                if metadata.get('expression_policy',{}).get('supported_regions',0):
-                    with fusion_lock:
-                        if ('expression',0) not in fusion_inputs:
-                            fusion_inputs[('expression',0)]=prepare(subject)
                 with shared_inputs(fusion_inputs):
                     output = get_meme(row["key"])(
                         images=[raw], texts=metadata.get("default_texts", [])
@@ -197,16 +274,10 @@ def run_job(job):
             return slot, row, metadata, path, preview
 
         used = {r['key'] for r in db.execute('SELECT key FROM results WHERE job_id=?', (job['id'],))}
-        remaining = iter(r for r in choices if r['key'] not in used)
+        remaining = render_candidates(db, choices, used)
         with ThreadPoolExecutor(max_workers=2) as executor:
-            while len(done) < 9:
-                batch = []
-                for slot in (i for i in range(9) if i not in done):
-                    row = next(remaining, None)
-                    if row is None: break
-                    batch.append(executor.submit(render_one, slot, row))
-                    if len(batch) == 2: break
-                if not batch: break
+            for assignments in render_batches(done, remaining):
+                batch = [executor.submit(render_one, slot, row) for slot, row in assignments]
                 for future in as_completed(batch):
                     try:
                         slot, row, metadata, path, preview = future.result()
@@ -263,6 +334,11 @@ def run_job(job):
 
 
 def maintenance():
+    from .storage import exclusive
+    with exclusive():
+        _maintenance()
+
+def _maintenance():
     db = connect()
     stamp = time.time()
     paths = []
@@ -270,37 +346,14 @@ def maintenance():
         with db:
             from .popularity import maintenance as clean_popularity
             clean_popularity(db)
-            for asset in list(
-                db.execute("SELECT * FROM assets WHERE created<?", (stamp - 86400,))
-            ):
-                if not db.execute(
-                    "SELECT 1 FROM jobs WHERE asset_id=? AND status IN ('queued','running')",
-                    (asset["id"],),
-                ).fetchone():
-                    paths.extend(
-                        [
-                            Path(asset["path"]),
-                            Path(asset["path"]).with_suffix(".subject.png"),
-                            Path(asset["path"]).with_suffix(".analysis.json"),
-                        ]
-                    )
-                    db.execute("DELETE FROM assets WHERE id=?", (asset["id"],))
-            for job in list(
-                db.execute("SELECT * FROM jobs WHERE created<?", (stamp - 7 * 86400,))
-            ):
-                if job["status"] in ("queued", "running"):
-                    continue
-                paths.extend(
-                    Path(v)
-                    for r in db.execute(
-                        "SELECT path,preview FROM results WHERE job_id=?", (job["id"],)
-                    )
-                    for v in r
-                )
-                db.execute("DELETE FROM results WHERE job_id=?", (job["id"],))
-                db.execute("DELETE FROM job_variations WHERE job_id=?", (job["id"],))
-
-                db.execute("DELETE FROM jobs WHERE id=?", (job["id"],))
+            if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='photo_upload_admissions'").fetchone():
+                db.execute('DELETE FROM photo_upload_admissions WHERE created<?',(stamp-3600,))
+            from .retention import expire
+            owners = {r[0] for r in db.execute('SELECT DISTINCT user_id FROM jobs UNION SELECT DISTINCT user_id FROM assets')}
+            # expire commits its own transaction before safe filesystem deletion.
+        for owner in owners:
+            expire(db,owner,stamp)
+        with db:
             db.execute("DELETE FROM events WHERE created<?", (stamp - 90 * 86400,))
             db.execute(
                 "DELETE FROM feedback_history WHERE created<?", (stamp - 90 * 86400,)
@@ -408,11 +461,9 @@ def main():
         db.close()
         from .studio import work_one
         work_one()
-        job = claim()
+        job = claim(wait_if_idle=True)
         if job:
             run_job(job)
-        else:
-            time.sleep(1)
 
 
 if __name__ == "__main__":

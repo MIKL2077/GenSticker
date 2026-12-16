@@ -107,10 +107,12 @@ class ExpressionDriverTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'model output'):
                 driver.render_frame({}, {}, configuration(), {}, 0)
         pixels = np.zeros((128, 128, 3), np.uint8)
-        points = np.zeros((478, 2), np.float32)
-        with patch.object(driver.m, 'warp', return_value=(pixels, np.ones((128, 128), np.float32), 1)):
-            with self.assertRaisesRegex(ValueError, 'folded'):
-                driver.deform(pixels, points, points)
+        points = np.full((478, 2), 32, np.float32)
+        points[driver.m.IDS[0]] = [36, 32]
+        desired = points.copy()
+        desired[driver.m.IDS[0]] = [28, 32]
+        with self.assertRaisesRegex(ValueError, 'folded'):
+            driver.deform(pixels, points, desired)
 
     def test_missing_model_keeps_existing_slot_fallback_and_old_recipes_keep_old_math(self):
         canvas = Image.new('RGBA', (64, 64), 'white')

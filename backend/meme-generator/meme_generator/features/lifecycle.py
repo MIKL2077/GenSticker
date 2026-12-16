@@ -180,7 +180,7 @@ def review_captions(identifier: str, params: CaptionReview, user=Depends(current
 
     from .content_safety import check_text
     check_text(params.texts, user, scene=3)
-    with write_guard(user["id"], 16384):
+    with write_guard(user["id"], 16384,auto_reclaim=False):
         row = studio.own_template(identifier, user)
         metadata = json.loads(row["metadata"])
         spec = json.loads(row["spec"])
@@ -332,7 +332,7 @@ def delete_account(params: Deletion, user=Depends(current_user)):
                         "SELECT name FROM sqlite_master WHERE type='table'"
                     )
                 }
-                for table in ("studio_ai_attempts", "content_reports"):
+                for table in ("studio_ai_attempts", "content_reports", "photo_upload_admissions"):
                     if table in tables:
                         db.execute(f"DELETE FROM {table} WHERE user_id=?", (uid,))
             for sid in studio_ids:

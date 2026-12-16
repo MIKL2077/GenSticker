@@ -111,9 +111,26 @@ class AIRequest(BaseModel):
     idempotency_key: str=Field(min_length=8,max_length=100)
 
 
-def enqueue(kind, payload, idem, user):
+def enqueue(kind, payload, idem, user, *, protected_jobs=()):
     from meme_generator.features.storage import write_guard
-    with write_guard(user['id'], len(json.dumps(payload).encode()) * 2 + 512 * 1024, ingress=len(json.dumps(payload).encode()) if kind in ('manual', 'template') else 0,job=True):
+    init().close()
+    digest=hashlib.sha256(json.dumps(payload,sort_keys=True).encode()).hexdigest()
+    protected_jobs=set(protected_jobs)
+    def preflight(db):
+        old=db.execute('SELECT * FROM studio_jobs WHERE user_id=? AND kind=? AND idem=?',(user['id'],kind,idem)).fetchone()
+        if old:
+            if old['digest']!=digest:raise HTTPException(409,'这次提交的内容已改变，请重新提交')
+            protected_jobs.add(old['id'])
+            return False
+        if db.execute("SELECT count(*) FROM studio_jobs WHERE user_id=? AND status IN ('queued','running')",(user['id'],)).fetchone()[0]>=3:raise HTTPException(429,'小窝里已有 3 个任务，等一个出炉再来吧')
+        if db.execute("SELECT count(*) FROM studio_jobs WHERE status IN ('queued','running')").fetchone()[0]>=40:raise HTTPException(503,'工作室排队中，请稍后再来')
+        if kind=='livegif':
+            from .livegif import own
+            own(payload['asset_id'],user['id'])
+        if kind=='template':
+            if db.execute('SELECT count(*) FROM studio_ai_attempts WHERE user_id=? AND created>?',(user['id'],time.time()-3600)).fetchone()[0]>=3:raise HTTPException(429,'识图已尝试 3 次，请一小时后再试，手动创作仍可使用')
+            if db.execute('SELECT 1 FROM studio_ai_daily WHERE user_id=? AND day=?',(user['id'],datetime.now(ZoneInfo('Asia/Shanghai')).date().isoformat())).fetchone():raise HTTPException(429,TEMPLATE_QUOTA_MESSAGE)
+    with write_guard(user['id'], len(json.dumps(payload).encode()) * 2 + 512 * 1024, ingress=len(json.dumps(payload).encode()) if kind in ('manual', 'template') else 0,job=True,protected_jobs=protected_jobs,before_reclaim=preflight):
         stamp=time.time();digest=hashlib.sha256(json.dumps(payload,sort_keys=True).encode()).hexdigest()
         db=init()
         try:
@@ -240,11 +257,12 @@ def edit_job(identifier:str,user=Depends(current_user)):
 
 @router.delete('/jobs/{identifier}',status_code=204)
 def delete_job(identifier:str,user=Depends(current_user)):
-    item=get_job(identifier,user)
-    if item['status'] in ('queued','running'):raise HTTPException(409,'任务还在制作中，出炉后可删除')
-    db=init()
-    with db:db.execute('DELETE FROM studio_jobs WHERE id=? AND user_id=?',(identifier,user['id']))
-    db.close();(root()/'studio_results'/identifier).unlink(missing_ok=True);(root()/'studio_replays'/(identifier+'.json')).unlink(missing_ok=True)
+    from .storage import exclusive
+    from .retention import delete_finished
+    with exclusive():
+        db=init()
+        try:delete_finished(db,user['id'],identifier,'studio')
+        finally:db.close()
     return Response(status_code=204)
 
 
@@ -278,7 +296,7 @@ def regenerate(identifier:str,params:Regenerate,user=Depends(current_user)):
             content_safety.check_image(base64.b64decode(data))
     if item['kind'] == 'livegif':
         content_safety.check_text(payload.get('text'), user)
-    return enqueue(item['kind'],payload,params.idempotency_key,user)
+    return enqueue(item['kind'],payload,params.idempotency_key,user,protected_jobs={identifier})
 
 
 def creator(user_id):
@@ -289,7 +307,7 @@ def creator(user_id):
 
 def save_template(user_id,name,spec,operations=None,conversion_metadata=None):
     from meme_generator.features.storage import write_guard
-    with write_guard(user_id, len(json.dumps(spec).encode()) + 8192, template=True):
+    with write_guard(user_id, len(json.dumps(spec).encode()) + 8192, template=True,auto_reclaim=False):
         identifier='user_'+uuid.uuid4().hex[:24];stamp=time.time();who=creator(user_id)
         layers=spec['layers'];images=max([l.get('slot',0)+1 for l in layers if l['type']=='subject'] or [0]);texts=max([l.get('slot',0)+1 for l in layers if l['type']=='text'] or [0])
         metadata={'name':name,'tags':['user-created'],'origin':'user-provided','license':'用户声明拥有使用及发布权利，未经许可不得转载','review':{'explicit_user_request':True},'creator':{'id':who['id'],'name':who['name'],'avatar':who['avatar']},'min_images':images,'max_images':images,'min_texts':texts,'max_texts':texts,'default_texts':spec.get('defaults',[]),'created_at':stamp,'operations':operations or []}
@@ -316,7 +334,7 @@ def create_template(params:Creation,user=Depends(current_user)):
         if len(backgrounds)!=1 or not params.background_image:raise HTTPException(422,'请重新上传背景图')
         background = decode_image(params.background_image)
         content_safety.check_image(background)
-    with write_guard(user['id'], len(params.background_image) + 65536, ingress=len(params.background_image) * 3 // 4, template=True):
+    with write_guard(user['id'], len(params.background_image) + 65536, ingress=len(params.background_image) * 3 // 4, template=True,auto_reclaim=False):
         if backgrounds:
             backgrounds[0]['value']=asset(background)
         # Render with the creator's avatar by default; reject invalid/overflowing layouts.
@@ -464,7 +482,7 @@ def work_one():
                 message='损图出炉啦，快来收下！';status='completed'
             elif job['kind']=='template':
                 from .storage import write_guard
-                with write_guard(job['user_id'], 4*1024*1024, template=True):
+                with write_guard(job['user_id'], 4*1024*1024, template=True,auto_reclaim=False):
                     from .quality import convert_caption
                     raw=base64.b64decode(payload['image'])
                     spec,metadata=convert_caption(raw,{'origin':'user-provided','review':{'explicit_user_request':True}},publish_result=False,allow_draft=True)
@@ -492,16 +510,19 @@ def work_one():
 
 
 def cleanup():
+    from .storage import exclusive
+    with exclusive():
+        _cleanup()
+
+def _cleanup():
     db=init()
     try:
-        paths=[r['id'] for r in db.execute('SELECT id FROM studio_jobs WHERE created<?',(time.time()-TTL,))]
+        from .retention import expire
+        for row in list(db.execute('SELECT DISTINCT user_id FROM studio_jobs')):
+            expire(db,row['user_id'],time.time())
         with db:
-            db.execute('DELETE FROM studio_jobs WHERE created<?',(time.time()-TTL,))
             db.execute("DELETE FROM studio_ai_daily WHERE day<date('now','-30 days')")
-        for identifier in paths:
-            (root()/'studio_results'/identifier).unlink(missing_ok=True)
-            (root()/'studio_replays'/(identifier+'.json')).unlink(missing_ok=True)
-        with db:db.execute('DELETE FROM studio_views WHERE job_id NOT IN (SELECT id FROM studio_jobs)')
+            db.execute('DELETE FROM studio_views WHERE job_id NOT IN (SELECT id FROM studio_jobs)')
         from .livegif import cleanup as clean_live
         clean_live()
         from .storage import collect_orphans

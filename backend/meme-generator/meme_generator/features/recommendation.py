@@ -13,7 +13,10 @@ def bundled_policy():
 
 
 def exclusion_reason(row, subject=None):
-    metadata = json.loads(row["metadata"])
+    return metadata_exclusion(row["key"], json.loads(row["metadata"]), bool(row.get("spec")), subject)
+
+
+def metadata_exclusion(key, metadata, has_spec, subject=None):
     if metadata.get("conversion") == "foreground-slot-v1":
         return "unreviewed-subject-replacement"
     if not metadata.get("min_images", 0) <= 1 <= metadata.get("max_images", 0):
@@ -24,7 +27,7 @@ def exclusion_reason(row, subject=None):
         <= metadata.get("max_texts", 0)
     ):
         return "requires-user-text"
-    if not row.get("spec") and row["key"] not in bundled_policy()["keys"]:
+    if not has_spec and key not in bundled_policy()["keys"]:
         return "single-image-render-not-reviewed"
     if subject is not None and subject not in metadata.get(
         "subject_types", ["person", "animal", "object", "unknown"]

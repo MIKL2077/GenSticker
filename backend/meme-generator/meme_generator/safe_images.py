@@ -14,7 +14,9 @@ def open_image(
     max_pixels=MAX_PIXELS,
     max_frames=MAX_FRAMES,
     max_total_pixels=MAX_TOTAL_PIXELS,
+    collect_rgba=None,
 ):
+    """Optionally collect a bounded timeline during the validation walk."""
     image = Image.open(source, formats=FORMATS)
     try:
         pixels = image.width * image.height
@@ -25,12 +27,25 @@ def open_image(
             raise ValueError("图片尺寸过大，请先缩小图片")
         # n_frames may itself walk an entire hostile GIF. Seek only as far as
         # the permitted frame/pixel budget, then reset the lazy reader.
-        try:
-            image.seek(allowed)
-        except EOFError:
-            pass
+        if collect_rgba is None:
+            try:
+                image.seek(allowed)
+            except EOFError:
+                pass
+            else:
+                raise ValueError("动画帧数或总像素过大，请先缩小动图")
         else:
-            raise ValueError("动画帧数或总像素过大，请先缩小动图")
+            original_size = image.size
+            frames = []
+            for index in range(allowed + 1):
+                try:
+                    image.seek(index)
+                except EOFError:
+                    break
+                if index == allowed or image.size != original_size:
+                    raise ValueError("动画帧数或总像素过大，请先缩小动图")
+                frames.append(image.convert("RGBA"))
+            collect_rgba.extend(frames)
         image.seek(0)
         return image
     except Exception:

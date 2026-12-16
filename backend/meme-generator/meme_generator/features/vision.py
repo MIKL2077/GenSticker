@@ -11,6 +11,16 @@ _emotion = None
 PROCESSOR_VERSION = "u2netp-portrait-v2-ferplus-v1"
 
 
+def _cpu_options(ort):
+    """Do not consume the worker's single CPU quota waiting for other threads."""
+    options = ort.SessionOptions()
+    options.intra_op_num_threads = 1
+    options.inter_op_num_threads = 1
+    options.add_session_config_entry("session.intra_op.allow_spinning", "0")
+    options.add_session_config_entry("session.inter_op.allow_spinning", "0")
+    return options
+
+
 def warmup(*, include_emotion=True):
     global _session, _emotion
     home = Path(os.getenv("U2NET_HOME", str(root() / "models")))
@@ -24,12 +34,9 @@ def warmup(*, include_emotion=True):
     expected = "309c8469258dda742793dce0ebea8e6dd393174f89934733ecc8b14c76f4ddd8"
     if hashlib.sha256((home / "u2netp.onnx").read_bytes()).hexdigest() != expected:
         raise ValueError("segmentation model checksum mismatch")
-    options = ort.SessionOptions()
-    options.intra_op_num_threads = 2
-    options.inter_op_num_threads = 1
     _session = ort.InferenceSession(
         str(home / "u2netp.onnx"),
-        sess_options=options,
+        sess_options=_cpu_options(ort),
         providers=["CPUExecutionProvider"],
     )
     if include_emotion and (home / "emotion-ferplus-8.onnx").is_file():
@@ -38,12 +45,9 @@ def warmup(*, include_emotion=True):
             != "a2a2ba6a335a3b29c21acb6272f962bd3d47f84952aaffa03b60986e04efa61c"
         ):
             raise ValueError("expression model checksum mismatch")
-        options = ort.SessionOptions()
-        options.intra_op_num_threads = 2
-        options.inter_op_num_threads = 1
         _emotion = ort.InferenceSession(
             str(home / "emotion-ferplus-8.onnx"),
-            sess_options=options,
+            sess_options=_cpu_options(ort),
             providers=["CPUExecutionProvider"],
         )
     return True

@@ -21,6 +21,8 @@ normalization_slots = asyncio.Semaphore(2)
 # Zero means unlimited; operators may still opt into a daily budget.
 USER_LIMIT = max(0, int(os.getenv("GENSTICKER_DAILY_LIMIT", "0")))
 GLOBAL_LIMIT = max(0, int(os.getenv("GENSTICKER_GLOBAL_LIMIT", "0")))
+MAX_PHOTO_BYTES = 3 * 1024 * 1024
+MAX_IMAGE_MASK_LENGTH = 1024 * 1024
 
 
 @router.get('/catalog')
@@ -30,18 +32,18 @@ def recommendation_catalog():
     return pool_summary(rows())
 
 
-def admit_generation(db, user_id, identifier, stamp):
+def admit_generation(db, user_id, identifier, stamp, *, reserve=True):
     """Call inside BEGIN IMMEDIATE. Reservations survive job deletion/restarts."""
     db.execute("CREATE TABLE IF NOT EXISTS generation_admissions(id TEXT PRIMARY KEY,user_id TEXT NOT NULL,created REAL NOT NULL)")
     db.execute("CREATE INDEX IF NOT EXISTS generation_admissions_user_time ON generation_admissions(user_id,created)")
     if db.execute('SELECT 1 FROM generation_admissions WHERE id=?',(identifier,)).fetchone():return
-    db.execute("DELETE FROM generation_admissions WHERE created<?", (stamp-3600,))
+    if reserve: db.execute("DELETE FROM generation_admissions WHERE created<?", (stamp-3600,))
     for window, limit in ((60, 8), (3600, 80)):
         recent = list(db.execute("SELECT created FROM generation_admissions WHERE user_id=? AND created>? ORDER BY created", (user_id,stamp-window)))
         if len(recent) >= limit:
             retry = max(1, int(recent[0]['created']+window-stamp)+1)
             raise HTTPException(429, f"生成有点快，{retry} 秒后再来，已有作品都还在", headers={'Retry-After':str(retry)})
-    db.execute("INSERT INTO generation_admissions VALUES(?,?,?)", (identifier,user_id,stamp))
+    if reserve: db.execute("INSERT INTO generation_admissions VALUES(?,?,?)", (identifier,user_id,stamp))
 
 
 def day():
@@ -49,7 +51,7 @@ def day():
 
 
 def normalize(raw):
-    if len(raw) > 3 * 1024 * 1024:
+    if len(raw) > MAX_PHOTO_BYTES:
         raise HTTPException(413, "照片不能超过3MB，请压缩后上传")
     try:
         with open_input_image(BytesIO(raw)) as original:
@@ -65,17 +67,47 @@ def normalize(raw):
         raise HTTPException(422, "照片格式无效或尺寸过大")
 
 
+def normalize_upload(raw, image_mask=""):
+    # Count the base64 form field as received, including its encoding overhead.
+    # A separate alpha plane must not bypass the existing upload/ingress budget.
+    if len(image_mask) > MAX_IMAGE_MASK_LENGTH or len(raw) + len(image_mask) > MAX_PHOTO_BYTES:
+        raise HTTPException(413, "照片和透明度数据不能超过3MB，请压缩后上传")
+    normalized = normalize(raw)
+    if not image_mask:
+        return normalized
+    try:
+        with open_input_image(BytesIO(raw)) as colour, open_image(BytesIO(normalized)) as upright:
+            if (colour.format != "JPEG" or max(colour.size) > 1024
+                    or colour.getexif().get(274, 1) != 1 or colour.size != upright.size):
+                raise ValueError("invalid colour plane")
+    except (UnidentifiedImageError, Image.DecompressionBombError, OSError, ValueError):
+        raise HTTPException(422, "透明图片颜色数据无效，请重新选择")
+    # Restore the original JPEG pixels, avoiding a second lossy colour encode.
+    # Its orientation and dimensions were checked against normalized input above.
+    from .upload_images import restore_upload_masks
+    return restore_upload_masks([raw], [image_mask])[0]
+
+
 @router.post("/assets", status_code=201)
-async def upload(file: UploadFile = File(...), subject_selected:bool=Form(default=False), user=Depends(current_user)):
+async def upload(file: UploadFile = File(...), subject_selected:bool=Form(default=False), image_mask:str=Form(default="",max_length=MAX_IMAGE_MASK_LENGTH), user=Depends(current_user)):
     from meme_generator.features.storage import write_guard
-    raw = await file.read(3 * 1024 * 1024 + 1)
+    raw = await file.read(MAX_PHOTO_BYTES + 1)
     if normalization_slots.locked():
         raise HTTPException(503, "照片处理繁忙，请稍后重试")
     async with normalization_slots:
-        normalized = await asyncio.to_thread(normalize, raw)
+        normalized = await asyncio.to_thread(normalize_upload, raw, image_mask)
         from .content_safety import check_image
         await asyncio.to_thread(check_image, normalized)
-    with write_guard(user['id'], len(normalized) + 65536, ingress=len(raw),photo=True):
+    digest = hashlib.sha256(normalized+(b':user-selected' if subject_selected else b'')).hexdigest()
+    protected_assets = set()
+    def preflight(db):
+        duplicate = db.execute("SELECT * FROM assets WHERE user_id=? AND hash=? AND created>?", (user['id'], digest, time.time()-86400)).fetchone()
+        if duplicate and Path(duplicate['path']).is_file():
+            protected_assets.add(duplicate['id'])
+            return False
+        if db.execute("SELECT COUNT(*) FROM photo_upload_admissions WHERE user_id=? AND created>?", (user['id'], time.time()-60)).fetchone()[0] >= 6:
+            raise HTTPException(429, "上传太快啦，请一分钟后再试")
+    with write_guard(user['id'], len(normalized) + 65536, ingress=len(raw)+len(image_mask),photo=True,protected_assets=protected_assets,before_reclaim=preflight):
         identifier = uuid.uuid4().hex
         db = connect()
         try:
@@ -90,7 +122,7 @@ async def upload(file: UploadFile = File(...), subject_selected:bool=Form(defaul
                     "expires_at": duplicate["created"] + 86400,
                 }
             if db.execute(
-                "SELECT COUNT(*) FROM assets WHERE user_id=? AND created>?",
+                "SELECT COUNT(*) FROM photo_upload_admissions WHERE user_id=? AND created>?",
                 (user["id"], time.time() - 60),
             ).fetchone()[0] >= 6:
                 raise HTTPException(429, "上传太快啦，请一分钟后再试")
@@ -106,6 +138,7 @@ async def upload(file: UploadFile = File(...), subject_selected:bool=Form(defaul
                     "INSERT INTO assets VALUES(?,?,?,?,?)",
                     (identifier, user["id"], digest, time.time(), str(path)),
                 )
+                db.execute("INSERT OR IGNORE INTO photo_upload_admissions VALUES(?,?,?)", (identifier,user["id"],time.time()))
         finally:
             db.close()
         return {"asset_id": identifier, "expires_at": time.time() + 86400}
@@ -205,92 +238,119 @@ class CreateJob(BaseModel):
     idempotency_key: str = Field(min_length=8, max_length=100)
 
 
+def _prepare_job(params, user, db, stamp):
+    old = db.execute(
+        "SELECT * FROM jobs WHERE user_id=? AND idempotency=?",
+        (user["id"], params.idempotency_key),
+    ).fetchone()
+    if old:
+        variation = db.execute(
+            "SELECT parent_id FROM job_variations WHERE job_id=?", (old["id"],)
+        ).fetchone()
+        same_photo = not params.asset_id or old["asset_id"] == params.asset_id
+        same_parent = (variation["parent_id"] if variation else None) == params.previous_job_id
+        if not same_photo or not same_parent:
+            raise HTTPException(409, "重试标识与照片不一致")
+        return {"job_id": old["id"], "status": old["status"]}
+    asset_id = params.asset_id
+    excluded, previous = set(), set()
+    if params.previous_job_id:
+        parent = owned(db, params.previous_job_id, user)
+        if parent["status"] not in ("completed", "failed"):
+            raise HTTPException(409, "上一批还在生成，请稍候")
+        if asset_id and asset_id != parent["asset_id"]:
+            raise HTTPException(409, "换一批需要使用同一张照片")
+        asset_id = parent["asset_id"]
+        previous = {
+            r["key"] for r in db.execute(
+                "SELECT key FROM results WHERE job_id=?", (parent["id"],)
+            )
+        }
+        prior = db.execute(
+            "SELECT excluded_keys FROM job_variations WHERE job_id=?", (parent["id"],)
+        ).fetchone()
+        excluded = set(json.loads(prior["excluded_keys"])) if prior else set()
+        excluded.update(previous)
+    if not asset_id:
+        raise HTTPException(422, "请上传照片或选择上一批生成记录")
+    heartbeat = db.execute("SELECT * FROM worker_state WHERE id=1").fetchone()
+    if not heartbeat or heartbeat["updated"] < stamp - 60:
+        raise HTTPException(503, "生成服务正在准备，请稍后再试")
+    asset = db.execute(
+        "SELECT * FROM assets WHERE id=? AND user_id=? AND created>?",
+        (asset_id, user["id"], stamp - 86400),
+    ).fetchone()
+    if not asset:
+        raise HTTPException(404, "照片不存在或已过期，请重新上传")
+    if db.execute(
+        "SELECT 1 FROM jobs WHERE user_id=? AND status IN ('queued','running')",
+        (user["id"],),
+    ).fetchone():
+        raise HTTPException(409, "已有任务正在生成，请稍候")
+    if (
+        db.execute(
+            "SELECT COUNT(*) FROM jobs WHERE status IN ('queued','running')"
+        ).fetchone()[0]
+        >= 10
+    ):
+        raise HTTPException(503, "服务繁忙，请稍后再试")
+    if USER_LIMIT and (
+        db.execute(
+            "SELECT COUNT(*) FROM quotas WHERE user_id=? AND day=? AND status!='refunded'",
+            (user["id"], day()),
+        ).fetchone()[0]
+        >= USER_LIMIT
+    ):
+        raise HTTPException(429, "今日次数已用完，明天再来试试")
+    if GLOBAL_LIMIT and (
+        db.execute(
+            "SELECT COUNT(*) FROM quotas WHERE day=? AND status!='refunded'",
+            (day(),),
+        ).fetchone()[0]
+        >= GLOBAL_LIMIT
+    ):
+        raise HTTPException(429, "今天服务额度已用完，请明天再试")
+    return {"asset_id": asset_id, "excluded": excluded, "previous": previous}
+
+
 @router.post("/jobs", status_code=202)
 def create(params: CreateJob, user=Depends(current_user)):
     from .storage import write_guard
-    with write_guard(user['id'], 5 * 1024 * 1024,job=True):
+    protected_jobs = {params.previous_job_id} if params.previous_job_id else set()
+    protected_assets = {params.asset_id} if params.asset_id else set()
+    # Reused assets can predate the upload gate. Resolve ownership before checking.
+    db = connect()
+    try:
+        prepared = _prepare_job(params, user, db, time.time())
+        if 'job_id' not in prepared:
+            previous_asset = db.execute('SELECT path FROM assets WHERE id=? AND user_id=?',
+                                        (prepared['asset_id'], user['id'])).fetchone()
+    finally:
+        db.close()
+    if 'job_id' not in prepared:
+        from .content_safety import check_image
+        try:
+            check_image(Path(previous_asset['path']).read_bytes())
+        except FileNotFoundError:
+            raise HTTPException(404, '照片不存在或已过期，请重新上传')
+    def preflight(db):
+        prepared = _prepare_job(params,user,db,time.time())
+        if 'job_id' in prepared:
+            protected_jobs.add(prepared['job_id'])
+            return False
+        else:
+            protected_assets.add(prepared['asset_id'])
+            admit_generation(db,user['id'],'preflight',time.time(),reserve=False)
+    with write_guard(user['id'], 5 * 1024 * 1024,job=True,protected_jobs=protected_jobs,protected_assets=protected_assets,before_reclaim=preflight):
         db = connect()
         stamp = time.time()
         identifier = uuid.uuid4().hex
         try:
             with db:
                 db.execute("BEGIN IMMEDIATE")
-                old = db.execute(
-                    "SELECT * FROM jobs WHERE user_id=? AND idempotency=?",
-                    (user["id"], params.idempotency_key),
-                ).fetchone()
-                if old:
-                    variation = db.execute(
-                        "SELECT parent_id FROM job_variations WHERE job_id=?", (old["id"],)
-                    ).fetchone()
-                    same_photo = not params.asset_id or old["asset_id"] == params.asset_id
-                    same_parent = (variation["parent_id"] if variation else None) == params.previous_job_id
-                    if not same_photo or not same_parent:
-                        raise HTTPException(409, "重试标识与照片不一致")
-                    return {"job_id": old["id"], "status": old["status"]}
-                asset_id = params.asset_id
-                excluded, previous = set(), set()
-                if params.previous_job_id:
-                    parent = owned(db, params.previous_job_id, user)
-                    if parent["status"] not in ("completed", "failed"):
-                        raise HTTPException(409, "上一批还在生成，请稍候")
-                    if asset_id and asset_id != parent["asset_id"]:
-                        raise HTTPException(409, "换一批需要使用同一张照片")
-                    asset_id = parent["asset_id"]
-                    previous = {
-                        r["key"] for r in db.execute(
-                            "SELECT key FROM results WHERE job_id=?", (parent["id"],)
-                        )
-                    }
-                    prior = db.execute(
-                        "SELECT excluded_keys FROM job_variations WHERE job_id=?", (parent["id"],)
-                    ).fetchone()
-                    excluded = set(json.loads(prior["excluded_keys"])) if prior else set()
-                    excluded.update(previous)
-                if not asset_id:
-                    raise HTTPException(422, "请上传照片或选择上一批生成记录")
-                heartbeat = db.execute("SELECT * FROM worker_state WHERE id=1").fetchone()
-                if not heartbeat or heartbeat["updated"] < stamp - 60:
-                    raise HTTPException(503, "生成服务正在准备，请稍后再试")
-                asset = db.execute(
-                    "SELECT * FROM assets WHERE id=? AND user_id=? AND created>?",
-                    (asset_id, user["id"], stamp - 86400),
-                ).fetchone()
-                if not asset:
-                    raise HTTPException(404, "照片不存在或已过期，请重新上传")
-                from .content_safety import check_image
-                try:
-                    check_image(Path(asset["path"]).read_bytes())
-                except FileNotFoundError:
-                    raise HTTPException(404, "照片不存在或已过期，请重新上传")
-                if db.execute(
-                    "SELECT 1 FROM jobs WHERE user_id=? AND status IN ('queued','running')",
-                    (user["id"],),
-                ).fetchone():
-                    raise HTTPException(409, "已有任务正在生成，请稍候")
-                if (
-                    db.execute(
-                        "SELECT COUNT(*) FROM jobs WHERE status IN ('queued','running')"
-                    ).fetchone()[0]
-                    >= 10
-                ):
-                    raise HTTPException(503, "服务繁忙，请稍后再试")
-                if USER_LIMIT and (
-                    db.execute(
-                        "SELECT COUNT(*) FROM quotas WHERE user_id=? AND day=? AND status!='refunded'",
-                        (user["id"], day()),
-                    ).fetchone()[0]
-                    >= USER_LIMIT
-                ):
-                    raise HTTPException(429, "今日次数已用完，明天再来试试")
-                if GLOBAL_LIMIT and (
-                    db.execute(
-                        "SELECT COUNT(*) FROM quotas WHERE day=? AND status!='refunded'",
-                        (day(),),
-                    ).fetchone()[0]
-                    >= GLOBAL_LIMIT
-                ):
-                    raise HTTPException(429, "今天服务额度已用完，请明天再试")
+                prepared = _prepare_job(params,user,db,stamp)
+                if 'job_id' in prepared:return prepared
+                asset_id, excluded, previous = prepared['asset_id'],prepared['excluded'],prepared['previous']
                 admit_generation(db, user['id'], identifier, stamp)
                 db.execute(
                     "INSERT INTO jobs(id,user_id,idempotency,asset_id,day,status,created,updated,algorithm) VALUES(?,?,?,?,?,?,?,?,?)",
@@ -569,49 +629,14 @@ def preferences(params: Preference, user=Depends(current_user)):
 
 @router.delete("/jobs/{identifier}", status_code=204)
 def delete(identifier: str, user=Depends(current_user)):
-    db = connect()
-    paths = []
-    try:
-        with db:
-            db.execute("BEGIN IMMEDIATE")
-            r = owned(db, identifier, user)
-            if r["status"] in ("queued", "running"):
-                raise HTTPException(409, "请等待生成完成后删除")
-            paths = [
-                Path(v)
-                for row in db.execute(
-                    "SELECT path,preview FROM results WHERE job_id=?", (identifier,)
-                )
-                for v in row
-            ]
-            asset = db.execute(
-                "SELECT * FROM assets WHERE id=?", (r["asset_id"],)
-            ).fetchone()
-            # Retain quota tombstones so deleting history cannot reset today's allowance.
-            db.execute("DELETE FROM events WHERE job_id=?", (identifier,))
-            db.execute("DELETE FROM feedback_history WHERE job_id=?", (identifier,))
-            db.execute("DELETE FROM results WHERE job_id=?", (identifier,))
-            db.execute("DELETE FROM job_variations WHERE job_id=?", (identifier,))
-            db.execute("DELETE FROM jobs WHERE id=?", (identifier,))
-            if (
-                asset
-                and not db.execute(
-                    "SELECT 1 FROM jobs WHERE asset_id=?", (r["asset_id"],)
-                ).fetchone()
-            ):
-                paths.extend(
-                    [
-                        Path(asset["path"]),
-                        Path(asset["path"]).with_suffix(".subject.png"),
-                        Path(asset["path"]).with_suffix(".analysis.json"),
-                        root()/"history_thumbs"/(r["asset_id"]+".jpg"),
-                    ]
-                )
-                db.execute("DELETE FROM assets WHERE id=?", (r["asset_id"],))
-        for path in paths:
-            path.unlink(missing_ok=True)
-    finally:
-        db.close()
+    from .storage import exclusive
+    from .retention import delete_finished
+    with exclusive():
+        db = connect()
+        try:
+            delete_finished(db,user['id'],identifier,'recommend')
+        finally:
+            db.close()
     return Response(status_code=204)
 
 

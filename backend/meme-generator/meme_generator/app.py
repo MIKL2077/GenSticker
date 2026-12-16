@@ -205,7 +205,8 @@ async def generate_json(key: str, params: GenerateRequest, request: Request):
         await asyncio.to_thread(content_safety.check_image, raw)
     identity = actor(request)
     cache_key = hashlib.sha256(json.dumps([identity, key, loaded_versions.get(key, 1), params.images, params.image_masks, params.texts, model_dump(args),params.extract_subject],sort_keys=True).encode()).hexdigest()
-    cacheable = key.startswith('auto_') or key in {'always','petpet','my_friend','look_flat','look_this_icon'}
+    cacheable = (key.startswith('auto_') or key in {'always','petpet','my_friend','look_flat','look_this_icon'}
+                 or (key.startswith('tenor_face_') and key in loaded_versions and identity.startswith('user:')))
     cached = render_cache.get(cache_key) if cacheable else None
     if cached:
         record(key, identity, 'generate')

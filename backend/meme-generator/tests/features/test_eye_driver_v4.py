@@ -19,7 +19,8 @@ class InnerBrowDriverTests(unittest.TestCase):
         values=np.zeros(17,np.float32);values[d.AU_ORDER.index(1)]=.8
         rgb=np.full((128,128,3),180,np.uint8)
         captured=[]
-        def deform(rgb,before,after):
+        def deform(rgb,before,after,*,portrait=None):
+            self.assertIsNone(portrait)
             captured.append(after.copy());return rgb.copy()
         with patch.object(d,'deform',side_effect=deform):
             d.eye_geometry(rgb,points,values)

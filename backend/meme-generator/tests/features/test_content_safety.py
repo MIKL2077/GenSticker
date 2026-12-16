@@ -64,7 +64,9 @@ class ContentSafetyTests(unittest.TestCase):
     def test_upload_failure_before_storage_quota_or_publication(self):
         raw=picture()
         encoded=base64.b64encode(raw).decode()
-        with patch.object(safety,'_check',side_effect=HTTPException(422,safety.VIOLATION)):
+        # Profile updates validate the nickname before decoding the avatar.
+        with patch.object(safety, 'check_text'), \
+                patch.object(safety, 'check_image', side_effect=HTTPException(422, '图片无法检查')):
             replies=[
                 self.client.post('/content/image',files={'file':('a.png',raw)}),
                 self.client.post('/recommend/assets',files={'file':('a.png',raw)}),
@@ -74,7 +76,7 @@ class ContentSafetyTests(unittest.TestCase):
                 self.client.post('/images/wechat-export',json={'image':encoded}),
             ]
         for reply in replies:
-            self.assertEqual((reply.status_code,reply.json().get('detail')),(422,safety.VIOLATION),reply.text)
+            self.assertEqual((reply.status_code,reply.json().get('detail')),(422,'图片无法检查'),reply.text)
         db=studio.init()
         try:
             self.assertEqual(db.execute('SELECT count(*) FROM studio_ai_daily').fetchone()[0],0)
@@ -89,18 +91,36 @@ class ContentSafetyTests(unittest.TestCase):
         out=BytesIO()
         frames=[Image.new('RGB',(32,32),(i*30,0,0)) for i in range(7)]
         frames[0].save(out,'GIF',save_all=True,append_images=frames[1:],duration=100)
-        batches=[]
-        def check(im):batches.append(im.copy())
-        with patch.object(safety,'_check_frame',side_effect=check):safety.check_image(out.getvalue())
-        self.assertEqual(len(batches),2)
-        self.assertEqual(batches[-1].getpixel((1,1)),(180,0,0))
+        with patch.object(safety.httpx, 'Client', side_effect=AssertionError('unexpected provider')):
+            safety.check_image(out.getvalue())
+            # An invalid final frame must still fail local decoding.
+            with self.assertRaises(HTTPException) as caught:
+                safety.check_image(out.getvalue()[:-12])
+            self.assertEqual(caught.exception.status_code, 422)
 
-    def test_invalid_session_and_provider_outage_block(self):
-        r=self.client.post('/content/text',json={'texts':['测试']})
-        self.assertEqual(r.status_code,401)
-        raw=picture()
-        with patch.dict(os.environ,{'WX_APP_SECRET':''}):
-            r=self.client.post('/content/image',files={'file':('a.png',raw)})
-            self.assertEqual((r.status_code,r.json()['detail']),(503,safety.UNAVAILABLE))
-        with patch.object(safety,'_check'):
-            self.assertEqual(self.client.post('/content/image',files={'file':('a.png',raw)}).status_code,204)
+    def test_image_upload_and_recommendation_work_without_provider_or_secret(self):
+        raw = picture()
+        with patch.dict(os.environ, {'WX_APP_SECRET': '', 'WX_APPID': ''}), \
+                patch.object(safety.httpx, 'Client') as client:
+            image = self.client.post('/content/image', files={'file': ('a.png', raw)})
+            self.assertEqual((image.status_code, image.content), (204, b''))
+            upload = self.client.post('/recommend/assets', files={'file': ('a.png', raw)})
+            self.assertEqual(upload.status_code, 201, upload.text)
+            self.assertTrue(upload.json()['asset_id'])
+            client.assert_not_called()
+
+    def test_invalid_and_oversized_images_are_not_accepted(self):
+        for data, status in ((b'not an image', 422), (b'x' * (10 * 1024 * 1024 + 1), 413)):
+            response = self.client.post('/content/image', files={'file': ('a.png', data)})
+            self.assertEqual(response.status_code, status)
+        with patch.object(safety, 'open_image', side_effect=ValueError('frame budget')):
+            with self.assertRaises(HTTPException) as caught:
+                safety.check_image(picture())
+            self.assertEqual(caught.exception.status_code, 422)
+
+    def test_text_requires_a_session_and_provider(self):
+        self.assertEqual(self.client.post('/content/text', json={'texts': ['测试']}).status_code, 401)
+        with patch.dict(os.environ, {'WX_APP_SECRET': ''}):
+            with self.assertRaises(HTTPException) as caught:
+                safety.check_text(['测试'], {'id': 'tester'})
+            self.assertEqual(caught.exception.status_code, 503)

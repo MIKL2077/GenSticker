@@ -172,7 +172,13 @@ class TemplateSpec(BaseModel):
                 raise ValueError("layer outside canvas")
             if layer.expression:
                 import math
-                if layer.type!='face' or any(not math.isfinite(px) or not math.isfinite(py) or px < -self.width or px > 2*self.width or py < -self.height or py > 2*self.height for px,py in layer.expression.points):
+                left, right = -self.width, 2 * self.width
+                top, bottom = -self.height, 2 * self.height
+                # Inclusive comparisons also reject infinities and NaN.
+                if layer.type != 'face' or not all(
+                    left <= px <= right and top <= py <= bottom
+                    for px, py in layer.expression.points
+                ):
                     raise ValueError('expression rig outside canvas bounds')
                 if layer.expression.base_box:
                     bx,by,bw,bh=layer.expression.base_box
@@ -241,9 +247,16 @@ def render(spec, images, texts=None, *, preview=False, _transparent=False, _base
     if spec.animation_asset:
         from .reaction_animation import render_animation
         return render_animation(spec,images,texts,preview=preview)
+    return _render_static(spec, images, texts, preview=preview, _transparent=_transparent, _base=_base,
+                          _reference=_reference, face_blend=face_blend, _fusion_inputs=_fusion_inputs,
+                          _return_image=_return_image)
+
+
+def _render_static(spec, images, texts, *, preview, _transparent, _base, _reference,
+                   face_blend, _fusion_inputs, _return_image):
     if _fusion_inputs is None:
         _fusion_inputs={}
-    canvas = _base.convert('RGBA').copy() if _base is not None else Image.new("RGBA", (spec.width, spec.height), (0,0,0,0) if _transparent else spec.background)
+    canvas = _base.convert('RGBA') if _base is not None else Image.new("RGBA", (spec.width, spec.height), (0,0,0,0) if _transparent else spec.background)
     if not preview and spec.reference_asset and face_blend!='replace':
         with open_image(root()/'template_assets'/(spec.reference_asset+'.png')) as original:
             _reference=original.convert('RGBA')

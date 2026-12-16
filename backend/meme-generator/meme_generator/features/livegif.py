@@ -28,7 +28,7 @@ async def save_result(file:UploadFile=File(...),idempotency_key:str=Form(min_len
 
 def prepare_result(raw,idem,user):
     from meme_generator.features.storage import write_guard
-    with write_guard(user['id'], len(raw) * 2 + 1024, ingress=len(raw),media=True):
+    with write_guard(user['id'], len(raw) * 2 + 1024, ingress=len(raw),media=True,auto_reclaim=False):
         from .studio import enqueue
         if not slots.acquire(False):raise HTTPException(503,'动图同步繁忙，请稍后再试')
         try:
@@ -99,7 +99,7 @@ async def upload(file:UploadFile=File(...),user=Depends(current_user)):
 
 def prepare(raw,user):
     from meme_generator.features.storage import write_guard
-    with write_guard(user, len(raw) + 1024 * 1024, ingress=len(raw),media=True):
+    with write_guard(user, len(raw) + 1024 * 1024, ingress=len(raw),media=True,auto_reclaim=False):
         if not slots.acquire(False):raise HTTPException(503,'动态素材正在准备，请稍后再传')
         identifier=uuid.uuid4().hex;path=directory()/(identifier+'.media')
         try:
@@ -157,6 +157,11 @@ class LiveJob(BaseModel):
 def create(params:LiveJob,user=Depends(current_user)):
     from .content_safety import check_text
     check_text(params.text, user)
+    from .storage import exclusive
+    with exclusive():
+        return _create_live(params,user)
+
+def _create_live(params,user):
     meta=own(params.asset_id,user['id'])
     if params.start>=meta['duration']:raise HTTPException(422,'起始时间已经超出视频长度')
     from .store import connect

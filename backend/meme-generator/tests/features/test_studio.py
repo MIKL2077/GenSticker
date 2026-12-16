@@ -140,29 +140,30 @@ class StudioTests(unittest.TestCase):
         with Image.open(rendered) as result:self.assertEqual(result.size,(512,512))
         db=studio.init();metadata=json.loads(db.execute('SELECT metadata FROM templates').fetchone()[0]);db.close();self.assertEqual(metadata['conversion'],'caption-preserved-v2');self.assertIn('quality',metadata)
 
-    def test_content_checks_require_both_text_and_image_pass(self):
+    def test_publish_uses_wechat_only_for_text(self):
         item=self.creation();row=studio.own_template(item['id'],{'id':'alice'});calls=[]
         class Reply:
             def __init__(self,data):self.data=data
             def json(self):return self.data
         class Provider:
-            image_code=0
+            text_code=0
             def __enter__(self):return self
             def __exit__(self,*args):pass
             def get(self,*args,**kwargs):return Reply({'access_token':'not-for-logs','expires_in':7200})
             def post(self,url,**kwargs):
                 calls.append(url)
                 if url.endswith('stable_token'):return Reply({'access_token':'not-for-logs','expires_in':7200})
-                if url.endswith('msg_sec_check'):return Reply({'errcode':0,'result':{'suggest':'pass'}})
-                return Reply({'errcode':self.image_code})
+                if not url.endswith('/wxa/msg_sec_check') or 'files' in kwargs:
+                    raise AssertionError('Unexpected provider request')
+                return Reply({'errcode':self.text_code,'result':{'suggest':'pass'}})
         provider=Provider();self.provider.stop()
         studio.content_safety._passes.clear()
         with patch.dict(os.environ,{'WX_APPID':'configured','WX_APP_SECRET':'not-for-output'}),patch.dict(studio.content_safety._token,{'value':'','expires':0}),patch.object(studio.content_safety.httpx,'Client',return_value=provider):
-            self.assertEqual(studio.moderate(row)[0],'published');self.assertTrue(any(u.endswith('msg_sec_check') for u in calls));self.assertTrue(any(u.endswith('img_sec_check') for u in calls))
+            self.assertEqual(studio.moderate(row)[0],'published');self.assertTrue(any(u.endswith('msg_sec_check') for u in calls))
             studio.content_safety._passes.clear()
-            provider.image_code=87014;self.assertEqual(studio.moderate(row)[0],'rejected')
+            provider.text_code=87014;self.assertEqual(studio.moderate(row)[0],'rejected')
             studio.content_safety._passes.clear()
-            provider.image_code=48001;self.assertEqual(studio.moderate(row)[0],'pending')
+            provider.text_code=48001;self.assertEqual(studio.moderate(row)[0],'pending')
 
     def test_publish_requires_rights_and_workflow_records_stay_private(self):
         self.assertEqual(self.client.post('/studio/templates',json={'name':'claim','spec':self.spec,'publish':True}).status_code,422)

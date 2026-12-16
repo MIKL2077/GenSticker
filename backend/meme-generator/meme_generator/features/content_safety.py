@@ -1,4 +1,4 @@
-"""Server-side WeChat content checks. Only explicit passes may leave the gate."""
+"""Local image validation and WeChat text moderation."""
 import hashlib
 import logging
 import os
@@ -11,7 +11,7 @@ import httpx
 from fastapi import APIRouter, File, HTTPException, Request, UploadFile
 from fastapi.concurrency import run_in_threadpool
 from fastapi.security import HTTPAuthorizationCredentials
-from PIL import Image, ImageOps, ImageSequence
+from PIL import Image, ImageSequence
 from pydantic import BaseModel, Field
 
 from ..account import connection, current_user
@@ -54,7 +54,8 @@ def _access_token(client, expired=None):
         return value
 
 
-def _check(endpoint, cache_key, **kwargs):
+def _check(cache_key, *, payload):
+    """Only text is sent to WeChat. Require an explicit pass."""
     with _cache_lock:
         if _passes.get(cache_key, 0) > time.monotonic():
             return
@@ -64,24 +65,25 @@ def _check(endpoint, cache_key, **kwargs):
         with httpx.Client(timeout=10) as client:
             token = _access_token(client)
             for attempt in range(2):
-                reply = client.post(_origin + '/wxa/' + endpoint, params={'access_token': token}, **kwargs).json()
+                reply = client.post(_origin + '/wxa/msg_sec_check',
+                                    params={'access_token': token}, json=payload).json()
                 code = reply.get('errcode')
                 if code not in (40001, 40014, 42001) or attempt:
                     break
                 token = _access_token(client, expired=token)
         suggestion = (reply.get('result') or {}).get('suggest')
         if code == 87014 or suggestion in ('risky', 'review'):
-            log.info('wechat safety %s blocked', endpoint)
+            log.info('wechat text check blocked')
             raise HTTPException(422, VIOLATION)
-        if type(code) is not int or code != 0 or (endpoint == 'msg_sec_check' and suggestion != 'pass'):
-            log.warning('wechat safety %s unavailable code=%s', endpoint, code)
+        if type(code) is not int or code != 0 or suggestion != 'pass':
+            log.warning('wechat text check unavailable code=%s', code)
             raise HTTPException(503, UNAVAILABLE)
         with _cache_lock:
             _passes[cache_key] = time.monotonic() + 300
             _passes.move_to_end(cache_key)
             if len(_passes) > 1024:
                 _passes.popitem(last=False)
-        log.info('wechat safety %s pass', endpoint)
+        log.info('wechat text check pass')
     except (httpx.HTTPError, KeyError, TypeError, ValueError, AttributeError):
         raise HTTPException(503, UNAVAILABLE) from None
     finally:
@@ -116,43 +118,18 @@ def check_text(values, user, scene=4):
     for offset in range(0, len(content), 2400):
         chunk = content[offset:offset+2400]
         key = ('text', scene, hashlib.sha256((openid + '\0' + chunk).encode()).digest())
-        _check('msg_sec_check', key, json={'version': 2, 'scene': scene, 'openid': openid, 'content': chunk})
-
-
-def _check_frame(image):
-    buf = BytesIO()
-    image.save(buf, 'JPEG', quality=86)
-    data = buf.getvalue()
-    _check('img_sec_check', ('image', hashlib.sha256(data).digest()),
-           files={'media': ('content.jpg', data, 'image/jpeg')})
+        _check(key, payload={'version': 2, 'scene': scene, 'openid': openid, 'content': chunk})
 
 
 def check_image(raw):
+    """Check image integrity locally, without classifying the depicted content."""
     try:
         with open_image(BytesIO(raw)) as source:
-            animated = getattr(source, 'n_frames', 1) > 1
-            if animated:
-                # Include every displayed frame, including partially transparent GIF deltas.
-                cell = min(360, max(source.size))
-                sheet = None
-            for index, frame in enumerate(ImageSequence.Iterator(source)):
-                rgba = ImageOps.exif_transpose(frame).convert('RGBA')
-                rgba.thumbnail((cell, cell) if animated else (750, 1000))
-                plate = Image.new('RGB', rgba.size, 'white')
-                plate.paste(rgba, mask=rgba.getchannel('A'))
-                if not animated:
-                    _check_frame(plate)
-                    return
-                slot = index % 6
-                if slot == 0:
-                    sheet = Image.new('RGB', (cell*2, cell*3), 'white')
-                sheet.paste(plate, (slot%2 * cell, slot//2 * cell))
-                if slot == 5:
-                    _check_frame(sheet)
-                    sheet = None
-            if sheet is not None:
-                _check_frame(sheet)
-    except (ValueError, OSError, Image.DecompressionBombError):
+            # open_image bounds the format, pixels and number of frames. Force
+            # decoding here so a corrupt later frame cannot pass as a valid GIF.
+            for frame in ImageSequence.Iterator(source):
+                frame.load()
+    except (ValueError, OSError, SyntaxError, EOFError, Image.DecompressionBombError):
         raise HTTPException(422, '图片无法检查，请缩小或重新选择') from None
 
 

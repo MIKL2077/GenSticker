@@ -2,6 +2,7 @@
 import hashlib
 import logging
 import os
+from collections import OrderedDict
 from pathlib import Path
 import threading
 from functools import lru_cache, wraps
@@ -12,7 +13,7 @@ import cv2
 import numpy as np
 from PIL import Image, ImageOps
 
-from . import expression_math as math
+from . import expression_math as math, template_pack
 from .store import root
 
 SEGMENT_SHA256 = 'c6748b1253a99067ef71f7e26ca71096cd449baefa8f101900ea23016507e0e0'
@@ -21,6 +22,18 @@ _detector = _segmenter = None
 _lock = threading.RLock()
 _log = logging.getLogger(__name__)
 _shared_inputs = ContextVar('expression_inputs', default=None)
+_placed_layers = ContextVar('placed_expression_layers', default=None)
+
+
+@contextmanager
+def placed_layers():
+    """Track successful placements for just one timeline, even inside a parallel job."""
+    layers = []
+    token = _placed_layers.set(layers)
+    try:
+        yield layers
+    finally:
+        _placed_layers.reset(token)
 
 
 @contextmanager
@@ -69,14 +82,35 @@ def close():
             if model is not None:
                 model.close()
         _detector = _segmenter = None
-    _asset.cache_clear()
-    _timeline.cache_clear()
+    _assets.clear()
+    reference_frames.cache_clear()
     from .expression_driver import close as close_driver
     close_driver()
 
 
-def prepare(source):
-    """The same source preparation as the frozen experiment, once per request slot."""
+def cutout_matte(alpha, points):
+    """Use a supplied silhouette only when the core of a frontal face is intact."""
+    if cv2.countNonZero(cv2.compare(alpha, 16, cv2.CMP_LT)) < alpha.size * .02:
+        return None
+    eyes = np.array([points[math.L_EYE].mean(0), points[math.R_EYE].mean(0)])
+    span = float(np.linalg.norm(eyes[1] - eyes[0]))
+    if span < 48 or abs(eyes[1, 1] - eyes[0, 1]) > span * .35:
+        return None
+    axis = (eyes[1] - eyes[0]) / span
+    if abs((points[1] - eyes.mean(0)) @ axis) > span * .26:
+        return None
+    features = points[math.L_BROW + math.R_BROW + math.L_EYE + math.R_EYE + math.NOSE + math.OUTER]
+    if np.any(features < 1) or np.any(features >= np.array(alpha.shape[::-1]) - 1):
+        return None
+    core = math.poly(alpha.shape, cv2.convexHull(features))
+    if cv2.minMaxLoc(alpha, mask=core)[0] < 224:
+        return None
+    face = math.poly(alpha.shape, points[math.OVAL]).astype(np.float32) / 255
+    return cv2.GaussianBlur(face * (alpha.astype(np.float32) / 255), (0, 0), .6)
+
+
+def prepare(source, *, animal_driver=False):
+    """Detect once. Only animal drivers can use a pre-existing cutout directly."""
     image = ImageOps.exif_transpose(source).convert('RGBA')
     if image.width*image.height > 4_000_000 or image.getchannel('A').getbbox() is None:
         from .face_slot import FaceInputError
@@ -87,74 +121,265 @@ def prepare(source):
             if not warmup():
                 return None
             import mediapipe as mp
-            data = mp.Image(image_format=mp.ImageFormat.SRGB, data=np.ascontiguousarray(np.array(image.convert('RGB'))))
+            rgb = np.array(image.convert('RGB'))
+            data = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb)
             result = _detector.detect(data)
             if not result.face_landmarks:
                 return None
             p = np.array([[p.x*image.width,p.y*image.height] for p in result.face_landmarks[0]],np.float32)
+            if animal_driver:
+                matte = cutout_matte(np.asarray(image.getchannel('A')), p)
+                if matte is not None:
+                    return {'rgb': rgb, 'p': p, 'matte': matte, 'cutout': True}
             seg = _segmenter.segment(data)
-            conf = np.stack([m.numpy_view().copy().squeeze() for m in seg.confidence_masks],axis=2)
+            hair, skin, accessories = (seg.confidence_masks[index].numpy_view().squeeze().copy()
+                                       for index in (1, 3, 5))
     except (ImportError, OSError, RuntimeError) as exc:
         _log.warning('A/B source preparation unavailable (%s); retaining original slot', type(exc).__name__)
         return None
     face = math.poly((image.height,image.width),p[math.OVAL]).astype('float32')/255
     alpha = np.array(image.getchannel('A'),dtype='float32')/255
-    matte = cv2.GaussianBlur(face*np.clip((conf[:,:,1]+conf[:,:,3]+conf[:,:,5])*1.6,0,1)*alpha,(0,0),.6)
+    matte = cv2.GaussianBlur(face*np.clip((hair+skin+accessories)*1.6,0,1)*alpha,(0,0),.6)
     eye_region = math.poly(face.shape,p[[33,70,300,263,425,205]])>0
-    accessory = float(np.mean(conf[:,:,5][eye_region])) if eye_region.any() else 0
-    return {'supported':True,'image':image,'rgb':np.array(image.convert('RGB')),'p':p,'n':math.normalized(p),
-            'matte':matte,'hair':conf[:,:,1]*alpha,'glasses':accessory>.12}
+    accessory = float(np.mean(accessories[eye_region])) if eye_region.any() else 0
+    return {'supported':True,'image':image,'rgb':rgb,'p':p,'n':math.normalized(p),
+            'matte':matte,'hair':hair*alpha,'glasses':accessory>.12}
 
 
-@lru_cache(maxsize=8)
+class TemplateAssets:
+    """Keep decoded template PNGs for a timeline, never photos or generated pixels."""
+
+    def __init__(self, limit):
+        self.limit = limit
+        self.entries = OrderedDict()
+        self.used = 0
+        self.lock = threading.Lock()
+
+    def clear(self):
+        with self.lock:
+            self.entries.clear()
+            self.used = 0
+
+    def remember(self, key, decode):
+        with self.lock:
+            if key in self.entries:
+                self.entries.move_to_end(key)
+                return self.entries[key]
+        pixels = decode()
+        if pixels is None or pixels.nbytes > self.limit:
+            return pixels
+        with self.lock:
+            if key not in self.entries:
+                while self.used + pixels.nbytes > self.limit or len(self.entries) >= 160:
+                    self.used -= self.entries.popitem(last=False)[1].nbytes
+                self.entries[key] = pixels
+                self.used += pixels.nbytes
+            return self.entries[key]
+
+    def load(self, directory, digest, mode):
+        from meme_generator.safe_images import open_image
+
+        def decode():
+            packed = template_pack.png(directory, digest, mode)
+            if packed is not None:
+                return packed
+            with open_image(Path(directory) / (digest + '.png')) as image:
+                return np.asarray(image.convert(mode))
+        return self.remember((directory, digest, mode), decode)
+
+
+_assets = TemplateAssets(24 * 1024 * 1024)
+
+
 def _asset(directory, digest, mode):
-    from meme_generator.safe_images import open_image
-    with open_image(Path(directory)/(digest+'.png')) as im:
-        return np.array(im.convert(mode))
+    return _assets.load(directory, digest, mode)
 
 
 @lru_cache(maxsize=2)
-def _timeline(directory, digest):
+def reference_frames(directory, digest):
+    """Read-only template frames shared by the clean plate and expression guide."""
     from meme_generator.safe_images import open_image
-    frames=[]
-    with open_image(Path(directory)/(digest+'.gif')) as im:
-        count=getattr(im,'n_frames',1)
-        if count>40 or im.width*im.height*count>8_000_000:raise ValueError('expression timeline exceeds budget')
-        for i in range(count):
-            im.seek(i);frames.append(np.array(im.convert('RGB')))
-    return frames
+    packed = template_pack.timeline(directory, digest)
+    if packed is not None:
+        return packed
+    frames = []
+    with open_image(Path(directory) / (digest + '.gif'), max_frames=40,
+                    max_total_pixels=8_000_000, collect_rgba=frames):
+        return tuple(frames)
 
 
-def guide(recipe):
+def guide(recipe, *, canvas_size=None):
     directory = str(root()/'template_assets')
-    original=_timeline(directory,recipe.reference_asset)[recipe.reference_index] if recipe.reference_format=='gif' else _asset(directory,recipe.reference_asset,'RGB')
-    patch=_asset(directory,recipe.base_asset,'RGB')
+    patch = _asset(directory, recipe.base_asset, 'RGB')
+    mask = _asset(directory, recipe.mask_asset, 'L')
+    if recipe.reference_format == 'gif':
+        frame = reference_frames(directory, recipe.reference_asset)[recipe.reference_index]
+        if (canvas_size and recipe.driver and recipe.domain == 'animal' and recipe.base_box
+                and recipe.driver.method != 'geometry-eye-v4'):
+            if frame.size != canvas_size or mask.shape != canvas_size[::-1]:
+                raise ValueError('expression guide size mismatch')
+            x, y, w, h = recipe.base_box
+            if patch.shape[:2] != (h, w):
+                raise ValueError('expression clean patch size mismatch')
+            left, top, width, height = cv2.boundingRect(mask)
+            if (0 <= x <= left and left + width <= x + w <= frame.width and
+                    0 <= y <= top and top + height <= y + h <= frame.height):
+                # A clean patch covering the entire edit needs no full canvas copy.
+                return {'original': np.asarray(frame.crop((x, y, x+w, y+h)).convert('RGB')),
+                        'base': patch, 'mask': mask[y:y+h, x:x+w], 'offset': (x, y),
+                        'p': np.array(recipe.points, np.float32)}
+        original = np.asarray(frame.convert('RGB'))
+    else:
+        original = _asset(directory, recipe.reference_asset, 'RGB')
     if recipe.base_box:
         x,y,w,h=recipe.base_box
         if patch.shape[:2]!=(h,w):raise ValueError('expression clean patch size mismatch')
         base=original.copy();base[y:y+h,x:x+w]=patch
     else:base=patch
-    authored={'original':original,'base':base,'mask':_asset(directory,recipe.mask_asset,'L'),'p':np.array(recipe.points,np.float32)}
+    authored={'original':original,'base':base,'mask':mask,'p':np.array(recipe.points,np.float32)}
     if recipe.controls:
         authored['components']=[(c,_asset(directory,c.mask_asset,'L')) for c in recipe.controls.components]
         if any(mask.shape!=original.shape[:2] for _,mask in authored['components']):raise ValueError('component guide size mismatch')
     return authored
 
 
-def composite(canvas, source, recipe, slot, cache):
-    key = ('expression',slot)
+def prepared_portrait(source, slot, cache, *, animal_driver=False):
+    """Share both successful detection and no-face results within one job."""
+    key = ('animal-portrait' if animal_driver else 'expression', slot)
     if key not in cache:
-        cache[key] = prepare(source)
-    portrait = cache[key]
+        with _lock:
+            if key not in cache:
+                cache[key] = prepare(source, animal_driver=True) if animal_driver else prepare(source)
+    return cache[key]
+
+
+def _covered_patch(directory, size, layer, recipe):
+    """Cache only the template crop when every visible layer pixel will be replaced."""
+    from meme_generator.safe_images import open_image
+
+    def decode():
+        packed = template_pack.patch(directory, size, layer, recipe)
+        if packed is not None:
+            return packed
+        x, y, w, h = layer.box
+        with open_image(Path(directory) / (layer.value + '.png')) as overlay:
+            if overlay.size != (w, h):
+                return None
+            alpha = np.asarray(overlay.convert('RGBA').getchannel('A'))
+        mask = template_pack.png(directory, recipe.mask_asset, 'L')
+        if mask is None:
+            with open_image(Path(directory) / (recipe.mask_asset + '.png')) as source:
+                mask = np.asarray(source.convert('L'))
+        if mask.shape != size[::-1]:
+            return None
+        crop = mask[y:y+h, x:x+w]
+        if cv2.countNonZero(mask) != cv2.countNonZero(crop) or np.any((alpha > 0) & (crop == 0)):
+            return None
+        # Keep RGB even under holes in the mask. The lighting estimate samples
+        # the entire bounding box, including adjacent pixels of the clean plate.
+        base = template_pack.png(directory, recipe.base_asset, 'RGB')
+        if base is None:
+            with open_image(Path(directory) / (recipe.base_asset + '.png')) as source:
+                if source.size != size:
+                    return None
+                plate = np.asarray(source.crop((x, y, x+w, y+h)).convert('RGB'))
+        elif base.shape[:2] == size[::-1]:
+            plate = base[y:y+h, x:x+w]
+        else:
+            return None
+        from .driver_detail import clean_chin
+        if template_pack.jaw_plate(recipe):
+            plate = clean_chin(plate, crop)
+        pixels = np.dstack((plate, crop))
+        pixels.flags.writeable = False
+        return pixels
+
+    key = (directory, size, layer.value, layer.box, recipe.mask_asset, recipe.base_asset,
+           template_pack.jaw_plate(recipe))
+    return _assets.remember(key, decode)
+
+
+def _prepare_pair(base, frame, images, cache, overlay, face, reference):
+    """A covered layer may be omitted only if this face will replace all its pixels."""
+    recipe = face.expression
+    if (overlay.type != 'asset' or face.type != 'face' or face.slot >= len(images)
+            or not recipe or not recipe.driver or recipe.domain != 'animal' or recipe.base_box
+            or recipe.reference_format != 'gif'
+            or recipe.reference_asset != frame.asset or recipe.reference_index != frame.source_index):
+        return None
+    # The general multi-layer renderer never retouches the chin.
+    if len(frame.layers) > 2 and template_pack.jaw_plate(recipe):
+        return None
+    needs_reference = recipe.driver.method == 'geometry-eye-v4'
+    if needs_reference and (reference is None or reference.size != base.size):
+        return None
+    portrait = prepared_portrait(images[face.slot], face.slot, cache, animal_driver=True)
+    if portrait is None:
+        return None
+    pixels = _covered_patch(str(root() / 'template_assets'), base.size, overlay, recipe)
+    if pixels is None:
+        return None
+    # A three-channel slice of RGBA still has a four-byte pixel stride.
+    # Split once here so the lighting, mask and blend operations can all
+    # consume contiguous input without a separate conversion at each call.
+    patch = cv2.cvtColor(pixels, cv2.COLOR_RGBA2RGB)
+    mask = cv2.extractChannel(pixels, 3)
+    authored = dict(original=patch, base=patch, mask=mask, offset=overlay.box[:2],
+                    p=np.asarray(recipe.points, np.float32), domain=recipe.domain)
+    if needs_reference:
+        authored['reference_rgb'] = np.asarray(reference.convert('RGB'))
+    return portrait, authored, recipe, face.slot
+
+
+def render_pair(base, frame, images, cache, *, reference=None):
+    """Preflight both pairs before placement. Fall back as a whole, in layer order."""
+    from .expression_driver import render_frame
+
+    layers = frame.layers
+    if len(layers) not in (2, 4):
+        return None
+    pairs = []
+    for i in range(0, len(layers), 2):
+        pair = _prepare_pair(base, frame, images, cache, layers[i], layers[i+1], reference)
+        if pair is None:
+            return None
+        pairs.append(pair)
+    results = []
+    for portrait, authored, recipe, slot in pairs:
+        driven = render_frame(portrait, authored, recipe.driver, cache, slot)
+        if driven is None:
+            return None
+        results.append((authored, recipe, driven))
+    canvas = base.convert('RGB')
+    for authored, recipe, driven in results:
+        _place(canvas, authored, recipe, cache, *driven)
+    return canvas
+
+
+def _place(canvas, authored, recipe, cache, result, metrics):
+    # Keep CURRENT canvas outside support: text/other subjects may already be edited.
+    allowed = cv2.threshold(authored['mask'], 0, 255, cv2.THRESH_BINARY)[1]
+    canvas.paste(result, authored.get('offset', (0, 0)), Image.fromarray(allowed))
+    layers = _placed_layers.get()
+    if layers is not None:
+        layers.append(recipe)
+    cache.setdefault('expression_stats', []).append({'mode': recipe.mode, 'applied': True, **metrics})
+
+
+def composite(canvas, source, recipe, slot, cache):
+    animal_driver = recipe.driver is not None and recipe.domain == 'animal'
+    portrait = prepared_portrait(source, slot, cache, animal_driver=animal_driver)
     stats = cache.setdefault('expression_stats',[])
     if portrait is None:
         stats.append({'mode':recipe.mode,'applied':False,'reason':'source_face_unavailable'})
         return False
-    authored = guide(recipe)
-    if authored['base'].shape[:2] != (canvas.height,canvas.width) or authored['mask'].shape != (canvas.height,canvas.width):
+    authored = guide(recipe, canvas_size=canvas.size)
+    expected = authored['mask'].shape if 'offset' in authored else (canvas.height, canvas.width)
+    if authored['base'].shape[:2] != expected or authored['mask'].shape != expected:
         raise ValueError('expression guide size mismatch')
     if recipe.driver:
         from .expression_driver import render_frame
+        authored['domain'] = recipe.domain
         driven = render_frame(portrait, authored, recipe.driver, cache, slot)
         if driven is None:
             stats.append({'mode': recipe.mode, 'applied': False, 'reason': 'expression_driver_unavailable'})
@@ -165,13 +390,7 @@ def composite(canvas, source, recipe, slot, cache):
         result,metrics=render_frame(portrait,authored,.58 if recipe.mode=='A' else .94,recipe.domain,recipe.controls)
     else:
         result, metrics = math.render_frame(portrait,authored,.58 if recipe.mode=='A' else .94,recipe.domain)
-    # Restore CURRENT canvas outside support: text/other subjects may already be edited.
-    pixels = np.array(canvas)
-    allowed = authored['mask']>0
-    pixels[allowed,:3] = np.array(result)[allowed]
-    pixels[allowed,3] = 255
-    canvas.paste(Image.fromarray(pixels))
-    stats.append({'mode':recipe.mode,'applied':True,**metrics})
+    _place(canvas, authored, recipe, cache, result, metrics)
     return True
 
 
@@ -184,10 +403,7 @@ def native_input(source, recipe, cache, slot):
     if recipe.driver:
         # Reviewed drivers have a declarative-canvas contract only.
         return source
-    key = ('expression',slot)
-    if key not in cache:
-        cache[key] = prepare(source)
-    portrait = cache[key]
+    portrait = prepared_portrait(source, slot, cache)
     if portrait is None:
         cache.setdefault('expression_stats',[]).append({'mode':recipe.mode,'applied':False,'reason':'source_face_unavailable'})
         return source
