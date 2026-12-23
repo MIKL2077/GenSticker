@@ -365,7 +365,10 @@ def register_routers():
 
     @app.get("/memes/keys")
     def _():
-        return get_meme_keys()
+        from meme_generator.features.catalog import refresh
+        from meme_generator.features.chase import rank
+        refresh()
+        return sorted(get_meme_keys(), key=rank)
 
     @app.get("/memes/{key}/info")
     def _(key: str):
@@ -420,6 +423,12 @@ def register_routers():
 
     @app.get("/memes/{key}/preview")
     async def _(key: str):
+        from meme_generator.features.chase import RANK
+        if key in RANK:
+            from meme_generator.features.catalog import declared
+            from meme_generator.features.public_preview import declared_source
+            original = await run_sync(declared_source)(declared(key))
+            return Response(original.getvalue(), media_type="image/jpeg")
         try:
             meme = get_meme(key)
             result = await run_sync(meme.generate_preview)()
@@ -491,6 +500,10 @@ def register_routers():
             elif params.max_images > 0 and params.max_texts > 0:
                 mixed.append(meme.key)
 
+        from meme_generator.features.chase import pin, rank
+        pin(cards)
+        all_keys.sort(key=rank)
+        image_only.sort(key=rank)
         if compact:
             for card in cards:
                 for name in ('attribution','counts','creator','featured_trial'):

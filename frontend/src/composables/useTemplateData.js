@@ -69,7 +69,13 @@ export function useTemplateData(showStatusMessage) {
     })
     return [...keys].sort((a,b)=>{
       const x=templateDetails.value.get(a)||{},y=templateDetails.value.get(b)||{}
-      if(sortMode.value==='hot')return (y.heat||0)-(x.heat||0)||a.localeCompare(b)
+      if(sortMode.value==='hot'){
+        if(libraryMode.value!=='mine' && (x.pinOrder || y.pinOrder)){
+          const order=(x.pinOrder || Infinity)-(y.pinOrder || Infinity)
+          if(order)return order
+        }
+        return (y.heat||0)-(x.heat||0)||a.localeCompare(b)
+      }
       if(sortMode.value==='cold')return (x.heat||0)-(y.heat||0)||a.localeCompare(b)
       if(sortMode.value==='old')return (x.createdAt||0)-(y.createdAt||0)||a.localeCompare(b)
       return (y.createdAt||0)-(x.createdAt||0)||a.localeCompare(b)
@@ -126,7 +132,7 @@ export function useTemplateData(showStatusMessage) {
           existing.attribution=null;existing.metadataLoaded=false
         }
         const params=card.params_type
-        nextDetails.set(card.key, { ...existing, name:card.name, animated:!!card.animated, faceBlend:!!card.face_blend, featuredTrial:!!card.featured_trial, inputHint:card.input_hint || '', keywords:card.keywords || [], tags:card.tags || [], heat:card.heat || 0, createdAt:card.created_at || 0, creator:card.creator, counts:card.counts || {}, localCapable:localKeys.has(card.key), ...(params ? {metadataLoaded:!!card.attribution || !!existing.attribution?.source_url, templateId:card.template_id, version:card.version, attribution:card.attribution || existing.attribution || {}, imageCount:`${params.min_images}-${params.max_images}`, textCount:`${params.min_texts}-${params.max_texts}`, defaultTexts:params.default_texts || []} : {}) })
+        nextDetails.set(card.key, { ...existing, pinOrder:card.pin_order || 0, name:card.name, animated:!!card.animated, faceBlend:!!card.face_blend, featuredTrial:!!card.featured_trial, inputHint:card.input_hint || '', keywords:card.keywords || [], tags:card.tags || [], heat:card.heat || 0, createdAt:card.created_at || 0, creator:card.creator, counts:card.counts || {}, localCapable:localKeys.has(card.key), ...(params ? {metadataLoaded:!!card.attribution || !!existing.attribution?.source_url, templateId:card.template_id, version:card.version, attribution:card.attribution || existing.attribution || {}, imageCount:`${params.min_images}-${params.max_images}`, textCount:`${params.min_texts}-${params.max_texts}`, defaultTexts:params.default_texts || []} : {}) })
         for(const word of [card.name,...(card.keywords||[]),...(card.tags||[])]){const value=normalizeSearch(word);if((value.length>=2&&value.length<=40)||['猫','狗','哭','笑','的'].includes(value))vocabulary.add(value)}
         nextSearch.set(card.key,normalizeSearch([card.key,card.template_id,card.name,...(card.keywords||[]),...(card.tags||[]),card.animated?'动图 GIF 动态':'静图 静态'].join(' ')))
         if(++processed%32===0){await yieldToUI();if(epoch!==catalogEpoch)return false}

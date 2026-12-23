@@ -140,6 +140,8 @@ def bootstrap():
         restore_scenes()
         from .expression_library import restore as restore_expression
         restore_expression()
+        from .chase import restore as restore_chase
+        restore_chase()
 
 
 def rows():
@@ -232,11 +234,18 @@ def public_metadata(raw):
 @router.get("/templates")
 def catalog():
     db=connect()
-    try:published=[dict(r) for r in db.execute("SELECT id,key,version,metadata FROM templates WHERE status='published'")]
+    try:
+        published = [dict(r) for r in db.execute(
+            "SELECT id,key,version,metadata FROM templates WHERE status='published' "
+            "AND NOT EXISTS (SELECT 1 FROM template_blocks WHERE template_blocks.key=templates.key)"
+        )]
     finally:db.close()
+    from .chase import pin
+    pin(published)
     return [
         {
             "template_id": r["id"],
+            **({"pin_order": r["pin_order"]} if "pin_order" in r else {}),
             "key": r["key"],
             "version": r["version"],
             **public_metadata(r["metadata"]),

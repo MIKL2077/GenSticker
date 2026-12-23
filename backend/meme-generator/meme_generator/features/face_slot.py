@@ -33,6 +33,11 @@ def prepared_background(reference, layers):
 
 def composite(canvas, source, layer, *, background_prepared=False, mode='replace', reference=None, fusion_inputs=None):
     if mode not in {'replace','color','seamless','expression'}:raise FaceInputError('请选择有效的融合方式')
+    if (getattr(layer, 'value', '') or '').startswith('auto_chase_v3_'):
+        from . import chase
+        if layer.value in chase.SCENES:
+            chase.composite(canvas, source, layer, {} if fusion_inputs is None else fusion_inputs)
+            return
     if layer.expression and mode=='replace':
         from . import expression_runtime
         cache={} if fusion_inputs is None else fusion_inputs
